@@ -33,6 +33,7 @@ Ist ein Geschäft noch nicht in der Datenbank, lädt `fraktion` es automatisch.
 ## Excel-Datei
 
 - **Abstimmungen:** eine Zeile pro Abstimmung, mit Gegenstand, Bedeutung von Ja und Nein, Linie der Fraktion, Stimmen von Fraktion und Rat, Ergebnis und abweichenden Mitgliedern. Rot heisst, die Fraktion ist unterlegen. Gelb heisst, es gab Abweichungen innerhalb der Fraktion.
+- **Fraktionen:** eine Zeile pro Abstimmung mit Linie und Stimmen (Ja/Nein/Enthaltung) jeder Fraktion. Grün heisst Ja, Rot Nein, Grau Enthaltung, Gelb gespalten. Im Blatt **Abstimmungen** zeigt zudem die Spalte «Gleiche Linie wie GLP», welche Fraktionen gleich gestimmt haben.
 - **Einzelstimmen:** Stimme jedes Fraktionsmitglieds pro Abstimmung.
 
 ## Hinweise

@@ -64,6 +64,10 @@ CREATE TABLE IF NOT EXISTS session (
 
 JA, NEIN, ENTHALTUNG = 1, 2, 3
 
+# Kurznamen und Reihenfolge der Fraktionen im Export; unbekannte Codes kommen ans Ende.
+FRAKTIONEN = {"V": "SVP", "S": "SP", "M-E": "Mitte", "RL": "FDP", "G": "Grüne", "GL": "GLP",
+              "FRAKTIONSLOS": "Fraktionslos"}
+
 
 # --------------------------------------------------------------------------- Schnittstelle
 
@@ -218,7 +222,12 @@ def report_rows(con, number, group):
     votes = con.execute(
         """SELECT id, vote_end, bill_title, subject, meaning_yes, meaning_no FROM vote
            WHERE business_short = ? ORDER BY vote_end, id""", (number,)).fetchall()
-    rows, singles = [], []
+    codes = [r[0] for r in con.execute(
+        """SELECT DISTINCT parl_group_code FROM voting JOIN vote ON vote.id = voting.vote_id
+           WHERE business_short = ?""", (number,))]
+    order = list(FRAKTIONEN)
+    codes.sort(key=lambda c: (order.index(c) if c in order else len(order), c or ""))
+    rows, singles, factions = [], [], []
     for vote_id, end, bill, subject, yes, no in votes:
         votings = con.execute(
             "SELECT first_name, last_name, canton, parl_group_code, decision, decision_text "
@@ -239,18 +248,28 @@ def report_rows(con, number, group):
         won = ("Ja" if line == "Ja" and total[JA] > total[NEIN] else
                "Ja" if line == "Nein" and total[NEIN] > total[JA] else
                "Nein" if line in ("Ja", "Nein") and total[JA] != total[NEIN] else "")
+        lines = {}
+        frow = [end.replace("T", " ") if end else "", bill or "", (subject or "").replace("\n", " "),
+                yes or "", no or "", result, f"{total[JA]}:{total[NEIN]}:{total[ENTHALTUNG]}"]
+        for c in codes:
+            fc = collections.Counter(v[4] for v in votings if v[3] == c)
+            lines[c] = group_line(fc)
+            frow += [lines[c], f"{fc[JA]}/{fc[NEIN]}/{fc[ENTHALTUNG]}"]
+        factions.append(frow)
+        same = ", ".join(FRAKTIONEN.get(c, c) for c in codes
+                         if c != group and line in ("Ja", "Nein", "Enthaltung") and lines[c] == line)
         rows.append([
             end.replace("T", " ") if end else "", bill or "", (subject or "").replace("\n", " "),
             yes or "", no or "", line, gc[JA], gc[NEIN], gc[ENTHALTUNG],
             len(mine) - gc[JA] - gc[NEIN] - gc[ENTHALTUNG],
-            total[JA], total[NEIN], total[ENTHALTUNG], result, won, "; ".join(dissent), vote_id])
+            total[JA], total[NEIN], total[ENTHALTUNG], result, won, "; ".join(dissent), same, vote_id])
         for v in mine:
             singles.append([end.replace("T", " ") if end else "", (subject or "").replace("\n", " "),
                             f"{v[1]} {v[0]}", v[2], v[5], vote_id])
-    return rows, singles
+    return rows, singles, codes, factions
 
 
-def write_excel(path, number, group, rows, singles):
+def write_excel(path, number, group, rows, singles, codes, factions):
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -261,8 +280,8 @@ def write_excel(path, number, group, rows, singles):
     head = ["Zeitpunkt", "Vorlage", "Gegenstand", "Ja bedeutet", "Nein bedeutet",
             f"Linie {group}", f"{group} Ja", f"{group} Nein", f"{group} Enth.", f"{group} nicht dabei",
             "Rat Ja", "Rat Nein", "Rat Enth.", "Ergebnis", f"{group} auf Siegerseite",
-            "Abweichende", "Abstimmungs-ID"]
-    widths = [16, 40, 40, 45, 45, 11, 7, 7, 7, 9, 7, 7, 7, 18, 11, 40, 12]
+            "Abweichende", f"Gleiche Linie wie {FRAKTIONEN.get(group, group)}", "Abstimmungs-ID"]
+    widths = [16, 40, 40, 45, 45, 11, 7, 7, 7, 9, 7, 7, 7, 18, 11, 40, 25, 12]
     ws.append(head)
     for r in rows:
         ws.append(r)
@@ -275,6 +294,38 @@ def write_excel(path, number, group, rows, singles):
         elif r[15]:
             for c in ws[i]:
                 c.fill = yellow
+
+    wsf = wb.create_sheet("Fraktionen")
+    top = ["", "", "", "", "", "", ""]
+    sub = ["Zeitpunkt", "Vorlage", "Gegenstand", "Ja bedeutet", "Nein bedeutet", "Ergebnis", "Rat J:N:E"]
+    for c in codes:
+        top += [FRAKTIONEN.get(c, c), ""]
+        sub += ["Linie", "J/N/E"]
+    wsf.append(top)
+    wsf.append(sub)
+    for f in factions:
+        wsf.append(f)
+    fills = {"Ja": PatternFill("solid", fgColor="D4EDDA"), "Nein": PatternFill("solid", fgColor="F8D7DA"),
+             "Enthaltung": PatternFill("solid", fgColor="E2E3E5"), "gespalten": yellow}
+    for i in range(len(codes)):
+        col = 8 + 2 * i
+        wsf.merge_cells(start_row=1, start_column=col, end_row=1, end_column=col + 1)
+        wsf.cell(1, col).alignment = Alignment(horizontal="center")
+        for r in range(3, len(factions) + 3):
+            fill = fills.get(wsf.cell(r, col).value)
+            if fill:
+                wsf.cell(r, col).fill = fill
+                wsf.cell(r, col + 1).fill = fill
+    for i, width in enumerate([16, 35, 40, 40, 40, 16, 10] + [11, 9] * len(codes), start=1):
+        wsf.column_dimensions[get_column_letter(i)].width = width
+    for row in wsf.iter_rows(min_row=1, max_row=2):
+        for c in row:
+            c.font = Font(bold=True)
+    for row in wsf.iter_rows(min_row=3):
+        for c in row:
+            c.alignment = Alignment(wrap_text=True, vertical="top")
+    wsf.freeze_panes = "D3"
+    wsf.auto_filter.ref = f"A2:{get_column_letter(wsf.max_column)}{wsf.max_row}"
 
     ws2 = wb.create_sheet(f"Einzelstimmen {group}")
     ws2.append(["Zeitpunkt", "Gegenstand", "Name", "Kanton", "Stimme", "Abstimmungs-ID"])
@@ -299,6 +350,8 @@ def write_excel(path, number, group, rows, singles):
     info.append(["Erstellt", dt.datetime.now(TZ).strftime("%d.%m.%Y %H:%M")])
     info.append(["Rot", f"{group} unterlegen"])
     info.append(["Gelb", f"Abweichungen innerhalb der Fraktion {group}"])
+    info.append(["Fraktionen", "Linie = Mehrheit der Fraktionsstimmen; J/N/E = Ja/Nein/Enthaltung. "
+                               "Grün Ja, Rot Nein, Grau Enthaltung, Gelb gespalten."])
     info.append(["Hinweis", "Linie = Mehrheit der Fraktionsstimmen. Ergebnis aus Ja gegen Nein "
                             "berechnet; Stichentscheide und qualifizierte Mehrheiten (Ausgabenbremse) "
                             "bitte im Amtlichen Bulletin prüfen."])
@@ -347,18 +400,19 @@ def cmd_fraktion(args):
     if args.aktualisieren or not have:
         if not sync_business(con, number):
             sys.exit(f"Zu {number} gibt es keine Abstimmungen in der Datenbank des Parlaments.")
-    rows, singles = report_rows(con, number, args.code)
+    rows, singles, codes, factions = report_rows(con, number, args.code)
     out = Path(args.out or f"{number}_{args.code}.xlsx")
-    write_excel(out, number, args.code, rows, singles)
+    write_excel(out, number, args.code, rows, singles, codes, factions)
 
     lost = sum(r[14] == "Nein" for r in rows)
     split = sum(bool(r[15]) for r in rows)
     print(f"{number}: {len(rows)} Abstimmungen, Fraktion {args.code} unterlegen in {lost}, "
           f"mit Abweichungen in {split}.")
-    for r in rows:
-        if "Gesamtabstimmung" in r[2] or "Schlussabstimmung" in r[2] or r[2] == "Eintreten":
-            print(f"  {r[0][:10]}  {r[2]:<17} {r[1][:60]:<60}  {args.code}: {r[5]} "
-                  f"({r[6]}/{r[7]}/{r[8]})  Rat {r[10]}:{r[11]}:{r[12]}")
+    names = [FRAKTIONEN.get(c, c) for c in codes]
+    for f in factions:
+        if "Gesamtabstimmung" in f[2] or "Schlussabstimmung" in f[2] or f[2] == "Eintreten":
+            parts = "  ".join(f"{n} {f[7 + 2 * i]} ({f[8 + 2 * i]})" for i, n in enumerate(names))
+            print(f"  {f[0][:10]}  {f[2]:<17} {f[1][:50]:<50}  Rat {f[6]}\n      {parts}")
     print(f"Excel: {out.resolve()}")
 
 
