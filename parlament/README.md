@@ -41,3 +41,39 @@ Ist ein Geschäft noch nicht in der Datenbank, lädt `fraktion` es automatisch.
 - Die **Linie** einer Fraktion ist die Mehrheit ihrer Stimmen. Das **Ergebnis** ist aus Ja gegen Nein berechnet. Stichentscheide des Präsidiums und qualifizierte Mehrheiten (Ausgabenbremse) im Amtlichen Bulletin prüfen.
 - Gegenstand und Bedeutung von Ja und Nein stammen unverändert aus der Datenbank des Parlaments.
 - Die Einzelstimmen werden pro Abstimmung abgefragt (Filter auf `IdVote`). Ein Filter auf die Geschäftsnummer in der Tabelle `Voting` ist in der Schnittstelle sehr langsam oder bricht ab.
+
+---
+
+# R-Skript: Abstimmungen und Voten (`parl_abstimmungen_voten.R`)
+
+Lädt die Daten für drei Auswertungen in einem Lauf und legt sie als CSV und Markdown ab, unter anderem für den Upload in Claude.
+
+| Teil | Inhalt | Dateien |
+|---|---|---|
+| A | Abstimmungen zu Motionen, Postulaten, Interpellationen und «Folge geben» bei Pa. Iv.: Stimmverhältnisse aller Fraktionen, GLP im Detail | `A_vorstoesse_abstimmungen.csv`, `A_vorstoesse_einzelstimmen_GLP.csv` |
+| B | Abstimmungen zu Geschäften des Bundesrates und zu Entwürfen aus Pa. Iv.: wie A, dazu Vorlage, Ankündigung des Präsidiums, Resultat laut Bulletin, Debattenblock und Redner | `B_vorlagen_abstimmungen.csv`, `B_vorlagen_einzelstimmen_GLP.csv`, `B_vorlagen_debatten_<Jahr>.md` |
+| C | Alle Voten von GLP-Ratsmitgliedern seit 2019 (NR und SR) | `C_voten_GLP.csv`, `C_voten_GLP_<Jahr>.md`, Ordner `C_voten_GLP_personen/` |
+
+`B_vorlagen_debatten_<Jahr>.md` enthält die Voten im Nationalrat in der Reihenfolge des Bulletins. Jede Abstimmung steht an der Stelle, an der sie stattfand, mit Bedeutung von Ja und Nein, Resultat und Stimmen aller Fraktionen. So lässt sich nachlesen, was zur Abstimmung geführt hat.
+
+## Gebrauch
+
+1. Oben im Skript `output_dir` setzen (z.B. auf den Ordner der bisherigen swissparl-Skripte).
+2. Ausführen. Fehlende Pakete (`httr`, `jsonlite`, `dplyr`, `purrr`, `tidyr`, `readr`) werden installiert.
+3. Ergebnis im Unterordner `export_parl`. Dateien über 20 MB werden nach Jahr bzw. Session aufgeteilt (`limit_mb`).
+
+Abgeschlossene Sessionen landen in `cache_parl` und werden nie mehr abgefragt. Bei späteren Läufen kommt nur die laufende bzw. letzte Session dazu. Den Cache einer Session löscht man, um sie neu zu laden. `geschaefte.rds` im Cache enthält den Status der Geschäfte zum Zeitpunkt der ersten Abfrage; diese Datei löschen, um den Status zu aktualisieren.
+
+## Wie die Verknüpfung funktioniert
+
+- Abstimmungen pro Session (`Vote`), Einzelstimmen in Paketen zu 50 Abstimmungen (`Voting`, Filter auf `IdVote`).
+- Im Bulletin (`Transcript`) steht jede namentliche Abstimmung als Eintrag vom Typ 2. Sein Feld `VoteId` entspricht der `RegistrationNumber` der Abstimmung.
+- Ein **Debattenblock** sind die Voten im selben Traktandum seit der vorangehenden Abstimmung. Abstimmungen ohne Votum dazwischen teilen sich den Block.
+- Pa. Iv.: Die Abstimmung «Folge geben» wird an `Ja_bedeutet`/`Nein_bedeutet` erkannt und gehört zu A, alle anderen Abstimmungen einer Pa. Iv. betreffen den Entwurf und gehören zu B.
+
+## Grenzen
+
+- Nur namentliche Abstimmungen des Nationalrats; der Ständerat stimmt meist ohne Namensliste ab.
+- Ohne Abstimmung erledigte Vorstösse (z.B. oppositionslos angenommen) fehlen in A.
+- «Ja» heisst nicht automatisch Zustimmung zum Vorstoss: massgebend sind `Ja_bedeutet` und `Nein_bedeutet`.
+- Die Linie einer Fraktion ist die Mehrheit ihrer Stimmen. Das Ergebnis ist aus Ja gegen Nein berechnet; bei Ausgabenbremse und Stichentscheiden gilt das Resultat im Bulletin (`Resultat_Bulletin`).
