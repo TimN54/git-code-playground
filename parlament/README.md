@@ -58,9 +58,36 @@ Lädt die Daten für drei Auswertungen in einem Lauf und legt sie als CSV und Ma
 
 ## Gebrauch
 
-1. Oben im Skript `output_dir` setzen (z.B. auf den Ordner der bisherigen swissparl-Skripte).
-2. Ausführen. Fehlende Pakete (`httr`, `jsonlite`, `dplyr`, `purrr`, `tidyr`, `readr`) werden installiert.
-3. Ergebnis im Unterordner `export_parl`. Dateien über 20 MB werden nach Jahr bzw. Session aufgeteilt (`limit_mb`).
+1. `output_dir` steht oben im Skript auf `C:/Users/t.nussbaumer/Documents/Automatisierung/swissparl`. Dort landen Cache (`cache_parl`), Export (`export_parl`) und die Datenbank `parlament.sqlite`.
+2. Ausführen. Fehlende Pakete (`httr`, `jsonlite`, `dplyr`, `purrr`, `tidyr`, `readr`, `DBI`, `RSQLite`) werden installiert.
+3. Dateien im Export über 20 MB werden nach Jahr bzw. Session aufgeteilt (`limit_mb`).
+
+## SQLite-Datenbank `parlament.sqlite`
+
+Für Abfragen mit Claude Code oder Cowork: den Ordner `swissparl` öffnen, Claude fragt die Datei mit SQL ab und liest nur das Resultat. Ab 2011 belegt sie rund 450 MB, gehört also nicht ins Repository. Sie wird bei jedem Lauf aus dem Cache neu aufgebaut (etwa eine Minute). Ist sie gerade geöffnet, liegt die neue Version in `parlament.sqlite.neu`.
+
+| Tabelle | Inhalt |
+|---|---|
+| `abstimmungen` | eine Zeile pro Abstimmung (`Teil` A oder B), mit Bedeutung von Ja/Nein, Resultat, GLP im Detail, Bulletin-Angaben |
+| `fraktionsstimmen` | eine Zeile pro Abstimmung und Fraktion: Linie, Ja, Nein, Enthaltung, nicht dabei |
+| `einzelstimmen` | eine Zeile pro Abstimmung und Ratsmitglied |
+| `personen`, `geschaefte`, `fraktionen` | Namen, Geschäftsangaben, Fraktionscodes |
+| `debatten` | Bulletin-Einträge zu Teil B in Reihenfolge, Voten und Abstimmungen (`IdVote`) |
+| `voten_glp` | alle Voten von GLP-Ratsmitgliedern seit 2019 |
+| `debatten_fts`, `voten_glp_fts` | Volltextindizes (Umlaute egal) |
+
+```sql
+-- Wo stimmten GLP und FDP unterschiedlich?
+SELECT a.Datum, a.Geschaeft, a.Gegenstand, a.GLP_Linie, f.Linie AS FDP
+FROM abstimmungen a
+JOIN fraktionsstimmen f ON f.IdVote = a.IdVote AND f.Fraktion = 'RL'
+WHERE a.GLP_Linie IN ('Ja','Nein') AND f.Linie IN ('Ja','Nein') AND a.GLP_Linie <> f.Linie;
+
+-- GLP-Voten zu einem Stichwort
+SELECT v.Datum, v.Name, v.Geschaefte, snippet(voten_glp_fts, 0, '[', ']', ' ... ', 20)
+FROM voten_glp_fts JOIN voten_glp v ON v.rowid = voten_glp_fts.rowid
+WHERE voten_glp_fts MATCH 'Netto* AND Null' ORDER BY v.Datum_ISO;
+```
 
 Abgeschlossene Sessionen landen in `cache_parl` und werden nie mehr abgefragt. Bei späteren Läufen kommt nur die laufende bzw. letzte Session dazu. Den Cache einer Session löscht man, um sie neu zu laden. `geschaefte.rds` im Cache enthält den Status der Geschäfte zum Zeitpunkt der ersten Abfrage; diese Datei löschen, um den Status zu aktualisieren.
 

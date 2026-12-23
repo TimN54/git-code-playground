@@ -43,7 +43,7 @@
 # ---------------------------------------------------------------------
 # 0. Einstellungen
 # ---------------------------------------------------------------------
-output_dir <- "swissparl_data" # anpassen, z.B. auf den Ordner der anderen Skripte
+output_dir <- "C:/Users/t.nussbaumer/Documents/Automatisierung/swissparl" # hier liegen Cache, Export und SQLite
 jahr_ab_abstimmungen <- 2011 # (A) und (B)
 jahr_ab_voten <- 2019 # (C)
 fraktion <- "GL" # Fraktionscode der GLP
@@ -51,8 +51,9 @@ vorstoss_typen <- c("Mo.", "Po.", "Ip.", "D.Ip.") # (A), Pa. Iv. wird unten sepa
 br_typen <- c("BRG") # (B), zusätzlich Entwürfe aus Pa. Iv.
 limit_mb <- 20 # grössere Dateien werden nach Jahr (bzw. Session) aufgeteilt
 praesidium_bei_c_weglassen <- TRUE # Sitzungsleitung durch GLP-Ratspräsidium nicht als Votum zählen
+sqlite_export <- TRUE # zusätzlich alles in output_dir/parlament.sqlite schreiben
 
-pakete <- c("httr", "jsonlite", "dplyr", "purrr", "tidyr", "readr")
+pakete <- c("httr", "jsonlite", "dplyr", "purrr", "tidyr", "readr", if (sqlite_export) c("DBI", "RSQLite"))
 fehlend <- setdiff(pakete, rownames(installed.packages()))
 if (length(fehlend)) install.packages(fehlend)
 suppressPackageStartupMessages(invisible(lapply(pakete, library, character.only = TRUE)))
@@ -514,7 +515,7 @@ voten_c <- voten |>
   transmute(
     Jahr = as.integer(substr(MeetingDate, 1, 4)), Datum = datum_ch(MeetingDate), Session, Rat = rat_name(MeetingCouncilAbbreviation),
     Name = SpeakerFullName, PersonNumber, Kanton = CantonAbbreviation, Funktion = SpeakerFunction,
-    Geschaefte, Titel, Link_Bulletin = link_bulletin(IdSubject),
+    Geschaefte, Titel, IdSubject, Link_Bulletin = link_bulletin(IdSubject),
     Link_Curia = ifelse(is.na(BusinessNumber), NA, link_curia(BusinessNumber)), Text
   )
 
@@ -560,3 +561,110 @@ message("\nFertig. Export in ", normalizePath(export_dir), ":")
 dateien <- list.files(export_dir, recursive = TRUE, full.names = TRUE)
 print(data.frame(Datei = sub(paste0(normalizePath(export_dir), "/?"), "", normalizePath(dateien)),
                  MB = round(file.size(dateien) / 1e6, 2)), row.names = FALSE)
+
+
+# ---------------------------------------------------------------------
+# 9. SQLite-Datenbank (output_dir/parlament.sqlite)
+# ---------------------------------------------------------------------
+# Alles in einer Datei, per SQL abfragbar (Claude Code/Cowork, DB Browser for
+# SQLite, R, Python). Die Datei wird bei jedem Lauf neu aufgebaut; die Daten
+# kommen aus dem Cache, das dauert etwa eine Minute.
+#
+# Tabellen:
+#   abstimmungen      eine Zeile pro Abstimmung (Teil A oder B), mit Bedeutung
+#                     von Ja/Nein, Resultat, GLP im Detail und Bulletin-Angaben
+#   fraktionsstimmen  eine Zeile pro Abstimmung und Fraktion (Linie, Ja, Nein, ...)
+#   einzelstimmen     eine Zeile pro Abstimmung und Ratsmitglied
+#   personen          Namen zu PersonNumber
+#   geschaefte        Typ, Titel, Urheber, Status der Geschäfte
+#   debatten          Bulletin-Einträge zu (B), Voten und Abstimmungen in Reihenfolge
+#   voten_glp         alle Voten von GLP-Ratsmitgliedern (C)
+#   debatten_fts, voten_glp_fts  Volltextindizes (FTS5)
+#
+# Beispiele:
+#   -- GLP-Linie bei allen Gesamtabstimmungen 2026
+#   SELECT Datum, Geschaeft, Titel, GLP_Linie, NR_Ja, NR_Nein FROM abstimmungen
+#   WHERE Jahr = 2026 AND Gegenstand = 'Gesamtabstimmung';
+#   -- Wo stimmten GLP und FDP unterschiedlich?
+#   SELECT a.Datum, a.Geschaeft, a.Gegenstand, a.GLP_Linie, f.Linie AS FDP
+#   FROM abstimmungen a JOIN fraktionsstimmen f ON f.IdVote = a.IdVote AND f.Fraktion = 'RL'
+#   WHERE a.GLP_Linie IN ('Ja','Nein') AND f.Linie IN ('Ja','Nein') AND a.GLP_Linie <> f.Linie;
+#   -- GLP-Voten zu einem Stichwort
+#   SELECT v.Datum, v.Name, v.Geschaefte, snippet(voten_glp_fts, 0, '[', ']', ' ... ', 20)
+#   FROM voten_glp_fts JOIN voten_glp v ON v.rowid = voten_glp_fts.rowid
+#   WHERE voten_glp_fts MATCH 'Netto* AND Null' ORDER BY v.Datum_ISO;
+if (sqlite_export) {
+  sqlite_pfad <- file.path(output_dir, "parlament.sqlite")
+  tmp_pfad <- paste0(sqlite_pfad, ".neu")
+  unlink(tmp_pfad)
+  con <- DBI::dbConnect(RSQLite::SQLite(), tmp_pfad)
+
+  zusatz <- votes |> transmute(IdVote = ID, Datum_ISO = format(zeit, "%Y-%m-%d"), Zeit = format(zeit, "%H:%M"), BusinessNumber)
+  db_abst <- bind_rows(abst |> filter(Teil == "A"), abst_b) |>
+    select(-matches("_(Linie|Ja/Nein/Enth)$") & !starts_with(paste0(glp, "_"))) |>
+    bind_cols(bind_rows(abst |> filter(Teil == "A"), abst_b) |> select(starts_with(paste0(glp, "_")))) |>
+    left_join(zusatz, by = "IdVote") |>
+    relocate(Datum_ISO, Zeit, .after = Datum) |>
+    relocate(BusinessNumber, .after = Geschaeft) |>
+    arrange(Datum_ISO, Zeit, IdVote)
+
+  db_fraktionen <- pro_fraktion |>
+    transmute(IdVote, Fraktion = ParlGroupCode, Fraktion_Name = kurz(ParlGroupCode),
+              Linie, Ja, Nein, Enthaltung, nicht_dabei = `nicht dabei`)
+
+  db_einzel <- votings |> transmute(IdVote, PersonNumber, Fraktion = ParlGroupCode, Stimme = e)
+
+  db_personen <- bind_rows(
+    votings |> distinct(PersonNumber, Vorname = FirstName, Nachname = LastName),
+    voten |> distinct(PersonNumber, Name = SpeakerFullName)
+  ) |>
+    group_by(PersonNumber) |>
+    summarise(Vorname = first(na.omit(Vorname)), Nachname = first(na.omit(Nachname)),
+              Name_Bulletin = first(na.omit(Name)), .groups = "drop")
+
+  db_debatten <- debatte |>
+    transmute(ID, IdSubject, SortOrder, Block, Datum_ISO = format(as.Date(MeetingDate, "%Y%m%d")),
+              Eintrag = ifelse(Type == 2, "Abstimmung", "Votum"), IdVote,
+              Redner = SpeakerFullName, Fraktion = ParlGroupAbbreviation, Funktion = SpeakerFunction,
+              Kanton = CantonAbbreviation, Text)
+
+  db_voten <- voten_c |>
+    mutate(Datum_ISO = format(as.Date(Datum, "%d.%m.%Y")), .after = Datum)
+
+  DBI::dbWithTransaction(con, {
+    DBI::dbWriteTable(con, "abstimmungen", db_abst)
+    DBI::dbWriteTable(con, "fraktionsstimmen", db_fraktionen)
+    DBI::dbWriteTable(con, "einzelstimmen", db_einzel)
+    DBI::dbWriteTable(con, "personen", db_personen)
+    DBI::dbWriteTable(con, "geschaefte", geschaefte)
+    DBI::dbWriteTable(con, "debatten", db_debatten)
+    DBI::dbWriteTable(con, "voten_glp", db_voten)
+    DBI::dbWriteTable(con, "fraktionen", legende)
+
+    for (sql in c(
+      "CREATE UNIQUE INDEX ix_abst ON abstimmungen (IdVote)",
+      "CREATE INDEX ix_abst_geschaeft ON abstimmungen (Geschaeft)",
+      "CREATE INDEX ix_abst_datum ON abstimmungen (Datum_ISO)",
+      "CREATE INDEX ix_fr ON fraktionsstimmen (IdVote, Fraktion)",
+      "CREATE INDEX ix_einzel_vote ON einzelstimmen (IdVote)",
+      "CREATE INDEX ix_einzel_person ON einzelstimmen (PersonNumber)",
+      "CREATE UNIQUE INDEX ix_personen ON personen (PersonNumber)",
+      "CREATE UNIQUE INDEX ix_geschaefte ON geschaefte (ID)",
+      "CREATE INDEX ix_debatten ON debatten (IdSubject, SortOrder)",
+      "CREATE INDEX ix_debatten_vote ON debatten (IdVote)",
+      "CREATE INDEX ix_voten_name ON voten_glp (Name)",
+      "CREATE VIRTUAL TABLE debatten_fts USING fts5(Text, Redner, content = 'debatten', content_rowid = 'rowid', tokenize = 'unicode61 remove_diacritics 2')",
+      "INSERT INTO debatten_fts (debatten_fts) VALUES ('rebuild')",
+      "CREATE VIRTUAL TABLE voten_glp_fts USING fts5(Text, Name, Geschaefte, Titel, content = 'voten_glp', content_rowid = 'rowid', tokenize = 'unicode61 remove_diacritics 2')",
+      "INSERT INTO voten_glp_fts (voten_glp_fts) VALUES ('rebuild')"
+    )) DBI::dbExecute(con, sql)
+  })
+  DBI::dbDisconnect(con)
+
+  unlink(sqlite_pfad)
+  if (file.exists(sqlite_pfad) || !file.rename(tmp_pfad, sqlite_pfad)) {
+    message("parlament.sqlite ist noch geöffnet (z.B. im DB Browser). Neue Version liegt in ", tmp_pfad)
+  } else {
+    message("SQLite: ", normalizePath(sqlite_pfad), " (", round(file.size(sqlite_pfad) / 1e6), " MB)")
+  }
+}
