@@ -27,17 +27,18 @@ SLF = "https://measurement-api.slf.ch/public/api"
 BULLETIN = "https://aws.slf.ch/api/bulletin/caaml/de/geojson"
 SMN = "https://data.geo.admin.ch/ch.meteoschweiz.ogd-smn"
 
-# Gebiet: SLF-Station am Berg (2050 bis 2550 m), MeteoSchweiz-Station im Tal,
+# Gebiet: SLF-Station am Berg (2050 bis 2700 m), Station im Tal (MeteoSchweiz, mit Ziffer am
+# Anfang: SLF-Messfeld),
 # MeteoSchweiz-Station am Berg für den Taupunkt (höchstens 10 km entfernt und 250 m höher
 # oder tiefer). None: Dort gibt es keine, es zählt die Messung der SLF-Station.
 AREAS = {
     "Andermatt": ("GOS3", "ANT", "GUE"),
     "Davos": ("WFJ2", "DAV", "WFJ"),
-    "Scuol": ("NAS2", "SCU", "NAS"),
+    "Unterengadin": ("NAS2", "SCU", "NAS"),
     "Flims Laax": ("CMA2", "ILZ", "CMA"),
     "Verbier": ("ATT2", "MOB", "ATT"),
     "Zermatt": ("ZER4", "ZER", None),
-    "Obergoms": ("OBW3", "ULR", "GRH"),
+    "Goms": ("OBW3", "ULR", "GRH"),
     "Puschlav": ("BER2", "ROB", "BEH"),
     "Oberengadin": ("BEV2", "SAM", None),
     "Engelberg": ("TIT2", "ENG", None),
@@ -49,6 +50,10 @@ AREAS = {
     "Les Mosses": ("CHA2", "CDM", None),
     "Simplon": ("SPN3", "SIM", None),
     "San Bernardino": ("MES2", "SBE", None),
+    "St. Antönien": ("KLO2", "5SA0", None),
+    "Val d'Hérens": ("ARO3", "4AO0", None),
+    "Olivone": ("DTR2", "6CB0", None),
+    "Bourg-St-Pierre": ("BOV2", "4BP0", "GSB"),
 }
 
 # Annahmen (einfache Faustregeln, nicht an Messdaten geeicht)
@@ -265,8 +270,9 @@ def build_area(name, top, valley, high, src, refresh):
     """Alle Tage eines Gebiets. Gibt None zurück, wenn eine aktuelle Schneehöhe fehlt."""
     hs_top = src["depth"].get(top["code"])
     hist_v, hist_h = src["history"][valley["code"]], src["history"][(high or top)["code"]]
-    hs_valley = next((v["hs"] for t, v in reversed(hist_v.items()) if v["hs"] is not None
-                      and t > max(hist_v) - timedelta(hours=24)), None)
+    recent = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=36)
+    measured_at, hs_valley = next(((t, v["hs"]) for t, v in reversed(hist_v.items())
+                                   if v["hs"] is not None and t > recent), (None, None))
     if hs_top is None or hs_valley is None:
         return None
     data = forecast(top, "basic-1h_basic-day_clouds-day_wind-3h", refresh)
@@ -280,7 +286,7 @@ def build_area(name, top, valley, high, src, refresh):
     # Die SLF-Tageswerte gelten für heute Morgen, der Schneefall seither kommt aus der Prognose
     since = past[-1][0] if past and past[-1][0] > now - timedelta(hours=36) else now
     new_top, depth_top = simulate(hs_top, hours, since)
-    new_valley, depth_valley = simulate(hs_valley, valley_hours, now)
+    new_valley, depth_valley = simulate(hs_valley, valley_hours, measured_at + offset)
 
     source = f"MeteoSchweiz {high['label']}" if high else f"SLF {top['label']}"
     if not hist_h:
@@ -305,7 +311,7 @@ def build_area(name, top, valley, high, src, refresh):
         tour = [h for h in hours if start <= h["time"] < end]
         gust = [g for t, g in zip(gusts["time"], gusts["gust"]) if g is not None
                 and start - timedelta(hours=2) <= datetime.fromisoformat(t) <= end]
-        if d not in depth_top or d not in depth_valley or len(tour) < TOUR_END - TOUR_START or not gust:
+        if start < now or d not in depth_top or d not in depth_valley or len(tour) < TOUR_END - TOUR_START or not gust:
             continue
         condition, _ = snow_state(events, start, end)
         days.append({
@@ -324,7 +330,7 @@ def build_area(name, top, valley, high, src, refresh):
 
 def load(refresh):
     api_key()    # fehlt der Schlüssel, sofort abbrechen
-    codes = sorted({c for a in AREAS.values() for c in a[1:] if c})
+    codes = sorted({c for a in AREAS.values() for c in a[1:] if c and not c[0].isdigit()})
     slf_codes = [a[0] for a in AREAS.values() if not a[2]]
     with ThreadPoolExecutor(8) as pool:
         jobs = {k: pool.submit(get_json, *v) for k, v in {
@@ -348,14 +354,17 @@ def load(refresh):
     plots = {s["code"]: s for s in raw["plots"]}
     points += [{**plots[r["station_code"]], "hs": r["HS"]} for r in raw["plot_values"]
                if r["station_code"] in plots and r.get("HS") is not None]
+    for r in raw["plot_values"]:
+        history[r["station_code"]] = {datetime.fromisoformat(r["measure_date"][:19]): {"hs": r.get("HS")}}
+    valleys = {**plots, **smn}
     src = {"daily": daily, "depth": depth, "history": history, "depth_points": points,
            "features": raw["bulletin"]["features"]}
 
     def job(item):
         name, (top, valley, high) = item
-        if top not in imis or valley not in smn or (high and high not in smn):
+        if top not in imis or valley not in valleys or valley not in history or (high and high not in smn):
             return None
-        return build_area(name, imis[top], smn[valley], smn.get(high), src, refresh)
+        return build_area(name, imis[top], valleys[valley], smn.get(high), src, refresh)
 
     with ThreadPoolExecutor(4) as pool:
         areas = list(pool.map(job, AREAS.items()))
@@ -406,12 +415,12 @@ def percent(d):
 
 def print_table(rows, target, top):
     print(f"\nSchneeverhältnisse am {label(target)}{target.year}, meister Neuschnee zuerst\n")
-    print(f"{'Gebiet':<15}{'Berg/Tal':>12} {'Neu 3 T.':>9} {'Sonne':>6}  {'Böen':<13}{'Taupunkt':>8}  "
+    print(f"{'Gebiet':<16}{'Berg/Tal':>12} {'Neu 3 T.':>9} {'Sonne':>6}  {'Böen':<13}{'Taupunkt':>8}  "
           f"{'Schneezustand':<24}{'Abfahrt ins Tal':<27}{'Progn.':>6}  Lawinen HEUTE")
     for a, d in rows[:top]:
         gust = f"{'⚑' * wind_flags(d['gust']):<3} {d['gust']:.0f} km/h"
         heights = f"{a['top']['elevation']:.0f}/{a['valley']['elevation']:.0f}"
-        print(f"{a['name']:<15}{heights:>12} {d['new']:>6.0f} cm {d['sun']:>4.1f} h  {gust:<13}"
+        print(f"{a['name']:<16}{heights:>12} {d['new']:>6.0f} cm {d['sun']:>4.1f} h  {gust:<13}"
               f"{degrees(d['dew']):>7}°  {d['condition']:<24}{run_text(a, d):<27}{percent(d):>6}  "
               f"{danger_text(a['danger'])}{'  ! viel Neuschnee' if d['new'] >= NEW_SNOW_WARNING else ''}")
     if reliability_note(rows):
@@ -428,8 +437,8 @@ h1{font-size:26px;line-height:1.2;margin:0 0 4px}h2{font-size:18px;margin:32px 0
 p,li{max-width:76ch}.sub{color:var(--ink2);margin:0 0 8px}
 .note{border-left:4px solid var(--warn);padding:4px 12px;margin:16px 0}
 .scroll{overflow-x:auto}table{border-collapse:separate;border-spacing:2px;width:100%;font-variant-numeric:tabular-nums}
-th{color:var(--ink2);font-weight:500;font-size:13px;text-align:left;padding:4px 8px;white-space:nowrap}
-td{padding:6px 8px;white-space:nowrap;vertical-align:top}.list td{border-bottom:1px solid var(--line)}
+th{color:var(--ink2);font-weight:500;font-size:13px;text-align:left;padding:4px 5px;white-space:nowrap}
+td{padding:6px 5px;white-space:nowrap;vertical-align:top}.list td{border-bottom:1px solid var(--line)}
 small{color:var(--ink2);display:block}.big{font-size:17px;font-weight:600}
 .cell{text-align:center;border-radius:4px;min-width:84px}.cell small{color:inherit}.cell.sel{outline:2px solid var(--ink);outline-offset:-2px}
 .heat th{text-align:center}.heat th:first-child{text-align:left}
@@ -507,7 +516,7 @@ nicht für den Tourentag. Neuschnee und Wind können sie stark erhöhen. Vor jed
 <li><b>Schneezustand:</b> Erreicht der Taupunkt 0 °C oder regnet es, wird der Schnee nass und danach hart. Er gilt erst nach
 {FRESH_COVER:.0f} cm Neuschnee wieder als pulvrig. Ab {WARM:.0f} °C Lufttemperatur bleibt Pulver nur schattseitig. Bis heute zählen Messwerte
 von MeteoSchweiz, wo eine Station auf ähnlicher Höhe steht ({e(mch)}). In den übrigen Gebieten misst die SLF-Station am Berg. Danach zählt die Prognose. «Zuletzt» meint die letzten 72 Stunden.</li>
-<li><b>Abfahrt ins Tal:</b> «ja» ab {RUN_OK:.0f} cm Schnee an der Talstation, «knapp» ab {RUN_THIN:.0f} cm. Bei «nein» steht die tiefste SLF-Station im Umkreis
+<li><b>Abfahrt ins Tal:</b> «ja» ab {RUN_OK:.0f} cm Schnee an der Talstation (im Val d'Hérens ist das Arolla, bei Olivone Campo Blenio), «knapp» ab {RUN_THIN:.0f} cm. Bei «nein» steht die tiefste SLF-Station im Umkreis
 von {NEARBY_KM} km, die heute mindestens {RUN_OK:.0f} cm misst. Das ist ein Anhaltspunkt, keine genaue Schneegrenze.</li></ul>
 <p class="sub">Quellen: meteoblue (Prognose), MeteoSchweiz (Messwerte), WSL-Institut für Schnee- und Lawinenforschung SLF
 (Messwerte und Bulletin, CC BY 4.0). Die Werte gelten für die Messstationen, nicht für das ganze Gebiet.</p></html>""", encoding="utf-8")

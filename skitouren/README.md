@@ -1,6 +1,6 @@
 # Schneeverhältnisse für Skitouren
 
-`schnee.py` vergleicht 18 Gebiete in den Schweizer Alpen, bis 6 Tage im Voraus. Pro Gebiet gibt es einen Punkt am Berg (2050 bis 2550 m) und einen im Tal darunter.
+`schnee.py` vergleicht 22 Gebiete in den Schweizer Alpen, bis 6 Tage im Voraus. Pro Gebiet gibt es einen Punkt am Berg (2050 bis 2700 m) und einen im Tal darunter.
 
 **Die Tabelle beschreibt den Schnee, nicht die Sicherheit.** Die angezeigte Lawinenstufe gilt für heute, nicht für den Tourentag. Massgebend ist immer das aktuelle [Lawinenbulletin](https://www.slf.ch).
 
@@ -28,7 +28,7 @@ Das Skript zeigt eine Tabelle und schreibt `bericht.html` mit der Wochenübersic
 | Sonne | Sonnenstunden am Berg | meteoblue |
 | Böen | stärkste Böe von 6 bis 15 Uhr: eine Fahne ab 20, zwei ab 40, drei über 80 km/h | meteoblue |
 | Schneezustand | Taupunkt ab 0 °C oder Regen: nicht mehr pulvrig, bis 10 cm Neuschnee darauf liegen. Lufttemperatur ab 2 °C: Pulver nur schattseitig | MeteoSchweiz oder SLF (gemessen), meteoblue |
-| Abfahrt ins Tal | ja ab 30 cm Schnee an der Talstation, knapp ab 10 cm | MeteoSchweiz (gemessen), meteoblue |
+| Abfahrt ins Tal | ja ab 30 cm Schnee an der Talstation, knapp ab 10 cm | MeteoSchweiz oder SLF (gemessen), meteoblue |
 
 Die Schwellen stehen oben im Skript. Es sind Faustregeln und noch nicht an echten Touren geprüft.
 
@@ -36,7 +36,7 @@ Die Schwellen stehen oben im Skript. Es sind Faustregeln und noch nicht an echte
 
 - Die Werte gelten für die Messstationen. Hangrichtung und Triebschnee sind nicht abgebildet.
 - Nach 4 bis 5 Tagen ist die Prognose oft sehr unsicher. Die Verlässlichkeit steht in jeder Zeile.
-- Ein Lauf ruft meteoblue 36-mal ab und verbraucht Credits. Die Prognose wird deshalb pro Tag zwischengespeichert.
+- Ein Lauf ruft meteoblue 44-mal ab und verbraucht Credits. Die Prognose wird deshalb pro Tag zwischengespeichert.
 - Die Schneebedeckung von ExoLabs (20 m Auflösung) ist nicht eingebaut. Der Zugang braucht ein Kundenlogin: https://exolabs-ch.gitbook.io/cosmos/service-authentication
 
 Quellen: meteoblue; MeteoSchweiz; WSL-Institut für Schnee- und Lawinenforschung SLF (CC BY 4.0).
