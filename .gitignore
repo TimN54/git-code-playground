@@ -2,3 +2,6 @@
 *.sqlite-journal
 *.xlsx
 __pycache__/
+skitouren/api_key.txt
+skitouren/cache/
+skitouren/bericht.html
