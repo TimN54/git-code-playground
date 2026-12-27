@@ -193,6 +193,11 @@ def snow_72h(past, forecast_snow, start):
     return sum(cm for t, cm in past + forecast_snow if since < t < start)
 
 
+def snow_on_day(forecast_snow, day):
+    """Neuschnee an einem Kalendertag, 0 bis 24 Uhr."""
+    return sum(cm for t, cm in forecast_snow if t.date() == day)
+
+
 # --- Daten holen ------------------------------------------------------------
 
 def get(url, name):
@@ -483,6 +488,7 @@ def build_area(name, top, valley, high, src, refresh):
         run = run_limit({z: v[d] for z, v in bands.items()}) if bands and all(d in v for v in bands.values()) else None
         days.append({
             "date": d, "new": snow_72h(past, new_top, start),
+            "day_new": snow_on_day(new_top, d),
             "blue": snow_72h(past, blue_snow, start) if d in blue_days else None,
             "sun": sum(h["sun"] for h in hours if h["time"].date() == d) / 60,
             "gust": max(h["gust"] for h in hours if start - timedelta(hours=2) <= h["time"] < end),
@@ -658,11 +664,11 @@ def write_report(areas, rows, target, path):
             if not d:
                 cells += "<td></td>"
                 continue
-            bg, ink = heat(d["new"])
-            tip = (f"{a['name']}, {label(day)}: {d['new']:.0f} cm Neuschnee, {d['sun']:.1f} h Sonne, "
+            bg, ink = heat(d["day_new"])
+            tip = (f"{a['name']}, {label(day)}: {d['day_new']:.0f} cm Neuschnee an diesem Tag, {d['sun']:.1f} h Sonne, "
                    f"Böen {d['gust']:.0f} km/h, {d['condition']}, Talabfahrt {' '.join(run_text(d))}")
             cells += (f'<td class="cell{" sel" if day == target else ""}" title="{e(tip)}" '
-                      f'style="background:{bg};color:{ink}"><b>{d["new"]:.0f} cm</b>'
+                      f'style="background:{bg};color:{ink}"><b>{d["day_new"]:.0f} cm</b>'
                       f'<small>{flag_svg(d["gust"])}☀ {d["sun"]:.0f} h</small></td>')
         grid.append(f"<tr><td>{e(a['name'])}</td>{cells}</tr>")
     note = reliability_note(rows)
@@ -676,10 +682,10 @@ def write_report(areas, rows, target, path):
 nicht für den Tourentag. Neuschnee und Wind können sie stark erhöhen. Vor jeder Tour das aktuelle
 <a href="https://www.slf.ch/de/lawinenbulletin-und-schneesituation/">Lawinenbulletin</a> lesen.</p>
 {f'<p class="note">{e(note)}</p>' if note else ""}
-<div class="scroll"><table class="list"><tr><th>Gebiet</th><th>Neuschnee</th><th>Sonne</th><th>Böen am Berg</th>
+<div class="scroll"><table class="list"><tr><th>Gebiet</th><th>Neuschnee 3 Tage</th><th>Sonne</th><th>Böen am Berg</th>
 <th>Schneezustand am Berg</th><th>Abfahrt ins Tal</th><th>meteoblue</th><th>Lawinen heute</th></tr>{''.join(lines)}</table></div>
 <p class="sub">Windfahnen: {flag_svg(30)}20 bis 40 km/h &nbsp; {flag_svg(60)}40 bis 80 km/h &nbsp; {flag_svg(90)}über 80 km/h</p>
-<h2>Wochenverlauf</h2><p class="sub">Je dunkler, desto mehr Neuschnee. Umrandet ist der gewählte Tag.</p>
+<h2>Wochenverlauf</h2><p class="sub">Neuschnee am jeweiligen Tag (0 bis 24 Uhr), nicht aufsummiert. Je dunkler, desto mehr. Umrandet ist der gewählte Tag.</p>
 <div class="scroll"><table class="heat"><tr><th>Gebiet</th>{''.join(f'<th>{label(d)}</th>' for d in dates)}</tr>{''.join(grid)}</table></div>
 <h2>So sind die Angaben zu lesen</h2><ul>
 <li><b>Schneezustand:</b> Erreicht der Taupunkt 0 °C oder regnet es, wird der Schnee nass und danach hart. Er gilt erst nach

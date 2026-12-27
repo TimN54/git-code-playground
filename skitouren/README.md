@@ -19,7 +19,7 @@ python3 schnee.py --neu                # meteoblue neu abrufen statt Tageskopie
 python3 -m unittest test_schnee        # Tests
 ```
 
-Das Skript zeigt eine Tabelle und schreibt `bericht.html` mit der Wochenübersicht.
+Das Skript zeigt eine Tabelle und schreibt `bericht.html` mit der Wochenübersicht. Dort steht der Neuschnee pro Kalendertag, in der Rangliste die Summe von 3 Tagen.
 
 ## Angaben
 

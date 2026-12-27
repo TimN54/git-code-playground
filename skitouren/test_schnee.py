@@ -83,6 +83,11 @@ class Model(unittest.TestCase):
         past = [(start - timedelta(hours=80), 99.0), (start - timedelta(hours=30), 5.0)]
         self.assertAlmostEqual(s.snow_72h(past, new, start), 17)
 
+    def test_snow_on_day(self):
+        new = [(datetime(2027, 1, 1, 23), 4), (datetime(2027, 1, 2, 0), 5), (datetime(2027, 1, 2, 23), 6),
+               (datetime(2027, 1, 3, 0), 7)]
+        self.assertEqual(s.snow_on_day(new, datetime(2027, 1, 2).date()), 11)
+
     def test_region(self):
         f = [{"geometry": {"type": "Polygon", "coordinates": [[[0, 0], [2, 0], [2, 2], [0, 2], [0, 0]]]},
               "properties": {"regions": [{"name": "A"}],
