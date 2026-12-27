@@ -1,9 +1,9 @@
-#!/usr/bin/env python3
-"""Schneeverhältnisse für Skitouren, bis 6 Tage im Voraus.
+"""Schneeverhältnisse für Skitouren, bis 8 Tage im Voraus.
 
 Zeigt pro Gebiet Neuschnee, Sonnenstunden, Böen, Schneezustand und Talabfahrt.
-Quellen: meteoblue (Prognose), MeteoSchweiz (Taupunkt, Schneehöhe im Tal),
-SLF (Schneehöhe am Berg, Neuschnee, Lawinenbulletin).
+Quellen: MeteoSchweiz (Prognose, Taupunkt), meteoblue (Vergleich, freiwillig),
+SLF (Schneehöhe, Neuschnee, Schneehöhenkarte für die Talabfahrt, Lawinenbulletin),
+swisstopo (Höhenmodell in gelaende.json).
 Das Resultat beschreibt den Schnee, NICHT die Sicherheit einer Tour.
 """
 import argparse
@@ -20,11 +20,15 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from statistics import median
 
 HERE = Path(__file__).resolve().parent
 CACHE = HERE / "cache"
 SLF = "https://measurement-api.slf.ch/public/api"
 BULLETIN = "https://aws.slf.ch/api/bulletin/caaml/de/geojson"
+SNOW_MAP = "https://snow-maps-hs.slf.ch/public/hs/map/HS1D-v2/current/encoded"
+STAC = "https://data.geo.admin.ch/api/stac/v1/collections/ch.meteoschweiz.ogd-local-forecasting"
+MCH_PARAMS = {"temperature": "tre200h0", "precipitation": "rre150h0", "gust": "fu3010h1", "sun": "sre000h0"}
 SMN = "https://data.geo.admin.ch/ch.meteoschweiz.ogd-smn"
 
 # Gebiet: SLF-Station am Berg (2050 bis 2700 m), Station im Tal (MeteoSchweiz, mit Ziffer am
@@ -59,11 +63,15 @@ AREAS = {
 # Annahmen (einfache Faustregeln, nicht an Messdaten geeicht)
 SETTLE_PER_HOUR = 0.993      # Neuschnee setzt sich: rund 15 % pro Tag
 MELT = 0.055                 # cm Schneehöhe pro Stunde und Grad über 0 °C
-RUN_OK, RUN_THIN = 30.0, 10.0    # cm Schnee im Tal für eine Abfahrt
+# Schwellen auf der SLF-Karte. Sie zeigt weniger als die Messstationen: 15 cm entsprechen dort
+# rund 30 cm, 5 cm rund 10 cm (Vergleich mit 91 Stationen unter 1800 m am 27.12.2026).
+RUN_OK, RUN_THIN = 15.0, 5.0
+BAND, BAND_POINTS = 100, 4       # Höhenstufen in m, Mindestzahl Geländepunkte pro Stufe
+LAPSE = 0.0055                   # °C pro Meter Höhenunterschied
+DEW_GAP = 3.0                    # Taupunkt unter der Temperatur, wenn die Feuchte fehlt
 FRESH_COVER = 10.0           # cm Neuschnee decken eine alte Kruste zu
 WARM = 2.0                   # °C, ab hier werden Sonnenhänge feucht
 NEW_SNOW_WARNING = 30.0      # cm Neuschnee in 72 h
-NEARBY_KM = 20
 TOUR_START, TOUR_END = 8, 15
 
 DANGER = {"low": (1, "gering"), "moderate": (2, "mässig"), "considerable": (3, "erheblich"),
@@ -132,15 +140,47 @@ def snow_state(events, start, end):
     return "pulvrig", top
 
 
-def valley_run(depth):
-    return "ja" if depth >= RUN_OK else "knapp" if depth >= RUN_THIN else "nein"
+def run_limit(bands):
+    """Talabfahrt aus {Höhenstufe: Schneehöhe}: (Urteil, Höhe, bis zu der genug Schnee liegt)."""
+    limit = None
+    for z in sorted(bands, reverse=True):
+        if bands[z] < RUN_OK:
+            break
+        limit = z
+    if limit is None:
+        return "nein", None
+    if limit == min(bands):
+        return "ja", limit
+    return ("knapp" if min(bands.values()) >= RUN_THIN else "nein"), limit
 
 
-def simulate(hs, hours, now):
+def between(low, high, share):
+    """Stundenwerte auf einer Höhe zwischen Tal (0) und Berg (1)."""
+    upper = {h["time"]: h for h in high}
+    out = []
+    for h in low:
+        u = upper.get(h["time"])
+        if u:
+            t, mm = (h[k] + (u[k] - h[k]) * share for k in ("temperature", "precipitation"))
+            out.append({"time": h["time"], "temperature": t, "precipitation": mm, "snowfraction": snow_share(t)})
+    return out
+
+
+def snow_share(temp):
+    """Schneeanteil am Niederschlag: alles Schnee bis 0 °C, alles Regen ab 2 °C."""
+    return clamp((2.0 - temp) / 2.0)
+
+
+def same_view(a, b):
+    """Sind sich zwei Neuschneeprognosen in etwa einig?"""
+    return abs(a - b) <= max(5.0, 0.35 * max(a, b))
+
+
+def simulate(hs, hours, start):
     """Neuschnee pro Stunde und Schneehöhe jeweils zu Beginn der Tour."""
     state, new, depth = {"hs": hs, "fresh": 0.0}, [], {}
     for h in hours:
-        if h["time"] < now:
+        if h["time"] < start:
             continue
         if h["time"].hour == TOUR_START:
             depth[h["time"].date()] = state["hs"]
@@ -234,6 +274,123 @@ def forecast(station, packages, refresh):
     return data
 
 
+def utc_offset(t):
+    """Schweizer Zeit: +2 h von Ende März bis Ende Oktober, sonst +1 h."""
+    def last_sunday(month):
+        d = datetime(t.year, month, 31, 1)
+        return d - timedelta(days=(d.weekday() + 1) % 7)
+    return timedelta(hours=2 if last_sunday(3) <= t < last_sunday(10) else 1)
+
+
+def mch_points():
+    text = get(f"{STAC.replace('api/stac/v1/collections/', '')}/ogd-local-forecasting_meta_point.csv",
+               "MeteoSchweiz-Prognosepunkte").decode("cp1252")
+    return [{"id": f"{r['point_id']};{r['point_type_id']}", "label": r["point_name"],
+             "elevation": float(r["point_height_masl"]), "lat": float(r["point_coordinates_wgs84_lat"]),
+             "lon": float(r["point_coordinates_wgs84_lon"])} for r in csv.DictReader(io.StringIO(text), delimiter=";")
+            if r["point_height_masl"] and r["point_coordinates_wgs84_lat"]]
+
+
+def nearest_point(place, points):
+    """Prognosepunkt mit ähnlicher Höhe: 1 km Distanz zählt wie 40 m Höhe."""
+    return min(points, key=lambda q: abs(q["elevation"] - place["elevation"]) + 40 * km(q, place))
+
+
+def mch_forecast(ids):
+    """Neuste MeteoSchweiz-Prognose für die Punkte: {Punkt: {Zeit in UTC: Werte}}."""
+    today = datetime.now(timezone.utc).date()
+    runs = {}
+    for day in (today, today - timedelta(days=1)):
+        try:
+            assets = json.loads(get(f"{STAC}/items/{day:%Y%m%d}-ch", "MeteoSchweiz-Prognose"))["assets"]
+        except SystemExit:
+            continue        # kurz nach Mitternacht fehlt der heutige Eintrag noch
+        for name, asset in assets.items():
+            run, param = name.split(".")[2:4]
+            runs.setdefault(run, {})[param] = asset["href"]
+        if any(set(MCH_PARAMS.values()) <= set(v) for v in runs.values()):
+            break
+    complete = [k for k, v in runs.items() if set(MCH_PARAMS.values()) <= set(v)]
+    if not complete:
+        raise SystemExit("Keine vollständige Prognose von MeteoSchweiz gefunden.")
+    run = max(complete)
+    path = CACHE / f"mch_{run}.json"
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if not set(ids) <= set(data):
+        data = {i: {} for i in ids}
+
+        def read(item):
+            key, param = item
+            lines = get(runs[run][param], "MeteoSchweiz-Prognose").decode("cp1252").splitlines()
+            head = lines[0].split(";")
+            a, b, t, v = (head.index(c) for c in ("point_id", "point_type_id", "Date", param))
+            return key, [(f"{x[a]};{x[b]}", x[t], float(x[v])) for x in (ln.split(";") for ln in lines[1:])
+                         if f"{x[a]};{x[b]}" in data and x[v]]
+
+        with ThreadPoolExecutor(4) as pool:
+            for key, rows in pool.map(read, MCH_PARAMS.items()):
+                for point, t, value in rows:
+                    data[point].setdefault(t, {})[key] = value
+        CACHE.mkdir(exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
+    return run, data
+
+
+def mch_hours(point, elevation, data):
+    """Stundenwerte in Schweizer Zeit, Temperatur auf die gesuchte Höhe umgerechnet."""
+    out = []
+    for text, v in sorted(data[point["id"]].items()):
+        if len(v) == len(MCH_PARAMS):
+            t = datetime.strptime(text, "%Y%m%d%H%M")
+            temp = v["temperature"] - LAPSE * (elevation - point["elevation"])
+            out.append({**v, "time": t + utc_offset(t), "temperature": temp, "snowfraction": snow_share(temp)})
+    return out
+
+
+def red_to_cm(red):
+    """Rotwert der SLF-Karte in cm: linear von 1 bis 400 cm, 0 heisst schneefrei."""
+    return 1 + red * 399 / 255 if red else 0.0
+
+
+def slf_snow_map():
+    """Schneehöhenkarte des SLF als Funktion (x, y in EPSG:3857) -> cm, dazu die gültige Zeit in UTC.
+
+    Blau markiert Flächen ohne Schneedecke oder ohne Daten. In unseren Gebieten sind sie schneefrei. Von Juli bis Oktober gibt es keine Karte.
+    """
+    try:
+        from PIL import Image
+    except ImportError:
+        raise SystemExit("Es fehlt das Paket Pillow. Bitte installieren: pip install pillow") from None
+    req = urllib.request.Request(SNOW_MAP, headers={"User-Agent": "skitouren-schnee/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            image = Image.open(io.BytesIO(resp.read())).convert("RGB")
+            x0, y0, x1, y1 = json.loads(resp.headers["ch.slf.snow-maps.extent"])
+            valid = datetime.strptime(resp.headers["ch.slf.snow-maps.valid-at"][:19], "%Y-%m-%dT%H:%M:%S")
+    except (urllib.error.URLError, TimeoutError, OSError, TypeError, ValueError) as e:
+        print(f"Hinweis: SLF-Schneehöhenkarte nicht verfügbar ({e}), Talabfahrt ohne Angabe.", file=sys.stderr)
+        return None
+    pixels, (w, h) = image.load(), image.size
+
+    def depth(x, y):
+        col, row = int((x - x0) / (x1 - x0) * w), int((y1 - y) / (y1 - y0) * h)
+        if not (0 <= col < w and 0 <= row < h):
+            return None
+        return red_to_cm(pixels[col, row][0])
+
+    return depth, valid
+
+
+def snow_bands(terrain, depth):
+    """Mittlere Schneehöhe (Median) pro 100-m-Höhenstufe zwischen Tal und Berg."""
+    bands = {}
+    for x, y, z in terrain:
+        cm = depth(x, y)
+        if cm is not None:
+            bands.setdefault(z // BAND * BAND, []).append(cm)
+    return {z: median(v) for z, v in bands.items() if len(v) >= BAND_POINTS}
+
+
 def parse_hours(data):
     d = data["data_1h"]
     keys = ("temperature", "relativehumidity", "precipitation", "snowfraction")
@@ -267,109 +424,109 @@ def km(a, b):
 
 
 def build_area(name, top, valley, high, src, refresh):
-    """Alle Tage eines Gebiets. Gibt None zurück, wenn eine aktuelle Schneehöhe fehlt."""
-    hs_top = src["depth"].get(top["code"])
-    hist_v, hist_h = src["history"][valley["code"]], src["history"][(high or top)["code"]]
-    recent = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=36)
-    measured_at, hs_valley = next(((t, v["hs"]) for t, v in reversed(hist_v.items())
-                                   if v["hs"] is not None and t > recent), (None, None))
-    if hs_top is None or hs_valley is None:
+    """Alle Tage eines Gebiets. Gibt None zurück, wenn Messwerte am Berg fehlen."""
+    hs_top, history = src["depth"].get(top["code"]), src["history"][(high or top)["code"]]
+    if hs_top is None or not history:
         return None
-    data = forecast(top, "basic-1h_basic-day_clouds-day_wind-3h", refresh)
-    hours = parse_hours(data)
-    valley_hours = parse_hours(forecast(valley, "basic-1h", refresh))
-    offset = timedelta(hours=data["metadata"]["utc_timeoffset"])
-    now = datetime.now(timezone.utc).replace(tzinfo=None) + offset
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    offset = utc_offset(now_utc)
+    now = now_utc + offset
+    point = nearest_point(top, src["points"])
+    hours = mch_hours(point, top["elevation"], src["mch"])
+    valley_hours = mch_hours(nearest_point(valley, src["points"]), valley["elevation"], src["mch"])
+
+    blue, humidity, blue_snow, blue_days, predictability = None, {}, [], set(), {}
+    if src["blue"]:
+        blue = forecast(top, "basic-1h_basic-day", refresh)
+        blue_hours = parse_hours(blue)
+        humidity = {h["time"]: h["relativehumidity"] for h in blue_hours}
+        predictability = dict(zip(blue["data_day"]["time"], blue["data_day"]["predictability"]))
 
     past = [(datetime.fromisoformat(r["measure_date"][:10]) + timedelta(hours=TOUR_START - 1),
              r.get("HN_1D") or 0.0) for r in src["daily"].get(top["code"], [])]
     # Die SLF-Tageswerte gelten für heute Morgen, der Schneefall seither kommt aus der Prognose
     since = past[-1][0] if past and past[-1][0] > now - timedelta(hours=36) else now
     new_top, depth_top = simulate(hs_top, hours, since)
-    new_valley, depth_valley = simulate(hs_valley, valley_hours, measured_at + offset)
+    if blue:
+        blue_snow, blue_depth = simulate(hs_top, blue_hours, since)
+        blue_days = set(blue_depth)
+
+    bands = {}      # Höhenstufe -> Schneehöhe pro Tag, ausgehend von der SLF-Karte
+    if src["map"]:
+        depth, valid = src["map"]
+        for z, cm in snow_bands(src["terrain"][name], depth).items():
+            share = clamp((z + BAND / 2 - valley["elevation"]) / (top["elevation"] - valley["elevation"]))
+            bands[z] = simulate(cm, between(valley_hours, hours, share), valid + offset)[1]
+
+    def dew(h):
+        rh = humidity.get(h["time"])
+        return dew_point(h["temperature"], rh) if rh is not None else h["temperature"] - DEW_GAP
 
     source = f"MeteoSchweiz {high['label']}" if high else f"SLF {top['label']}"
-    if not hist_h:
-        return None
-    events = [(t + offset, v["temp"], v["dew"], 0.0, 0.0) for t, v in hist_h.items()
+    events = [(t + offset, v["temp"], v["dew"], 0.0, 0.0) for t, v in history.items()
               if v["temp"] is not None and v["dew"] is not None and t + offset < now]
     measured_dew = max((e[2] for e in events if e[0] > now - timedelta(hours=72)), default=None)
     events += [(t, -99.0, -99.0, cm, 0.0) for t, cm in past if cm and t < now]
     snow = dict(new_top)
-    events += [(h["time"], h["temperature"], dew_point(h["temperature"], h["relativehumidity"]),
-                snow[h["time"]], h["precipitation"] * (1 - h["snowfraction"]))
+    events += [(h["time"], h["temperature"], dew(h), snow[h["time"]], h["precipitation"] * (1 - h["snowfraction"]))
                for h in hours if h["time"] >= now and h["time"] in snow]
     events += [(t, -99.0, -99.0, cm, 0.0) for t, cm in new_top if t < now]
     events.sort()
 
-    day, gusts = data["data_day"], data["data_3h"]
     days = []
-    for i, text in enumerate(day["time"]):
-        d = date.fromisoformat(text)
+    for d in sorted(depth_top):
         start = datetime(d.year, d.month, d.day, TOUR_START)
         end = start.replace(hour=TOUR_END)
         tour = [h for h in hours if start <= h["time"] < end]
-        gust = [g for t, g in zip(gusts["time"], gusts["gust"]) if g is not None
-                and start - timedelta(hours=2) <= datetime.fromisoformat(t) <= end]
-        if start < now or d not in depth_top or d not in depth_valley or len(tour) < TOUR_END - TOUR_START or not gust:
+        if start < now or len(tour) < TOUR_END - TOUR_START:
             continue
-        condition, _ = snow_state(events, start, end)
+        run = run_limit({z: v[d] for z, v in bands.items()}) if bands and all(d in v for v in bands.values()) else None
         days.append({
-            "date": d, "new": snow_72h(past, new_top, start), "sun": (day["sunshine_time"][i] or 0) / 60,
-            "gust": 3.6 * max(gust), "condition": condition,
-            "dew": max(dew_point(h["temperature"], h["relativehumidity"]) for h in tour),
-            "hs": depth_top[d], "hs_valley": depth_valley[d], "run": valley_run(depth_valley[d]),
-            "temp": sum(h["temperature"] for h in tour) / len(tour),
-            "predictability": day["predictability"][i]})
-    near = [p for p in src["depth_points"] if p["hs"] >= RUN_OK and km(p, top) <= NEARBY_KM]
+            "date": d, "new": snow_72h(past, new_top, start),
+            "blue": snow_72h(past, blue_snow, start) if d in blue_days else None,
+            "sun": sum(h["sun"] for h in hours if h["time"].date() == d) / 60,
+            "gust": max(h["gust"] for h in hours if start - timedelta(hours=2) <= h["time"] < end),
+            "condition": snow_state(events, start, end)[0], "dew": max(dew(h) for h in tour),
+            "hs": depth_top[d], "run": run, "temp": sum(h["temperature"] for h in tour) / len(tour),
+            "predictability": predictability.get(d.isoformat())})
     region, danger = region_of(top, src["features"])
     return {"name": name, "region": region, "danger": danger, "top": top, "valley": valley,
-            "hs_valley_now": hs_valley, "measured_dew": measured_dew, "dew_source": source, "days": days,
-            "lowest": min(near, key=lambda p: p["elevation"], default=None)}
+            "measured_dew": measured_dew, "dew_source": source, "point": point, "days": days}
 
 
-def load(refresh):
-    api_key()    # fehlt der Schlüssel, sofort abbrechen
-    codes = sorted({c for a in AREAS.values() for c in a[1:] if c and not c[0].isdigit()})
+def load(refresh, use_blue):
+    if use_blue:
+        api_key()    # fehlt der Schlüssel, sofort abbrechen
+    codes = sorted({a[2] for a in AREAS.values() if a[2]})
     slf_codes = [a[0] for a in AREAS.values() if not a[2]]
     with ThreadPoolExecutor(8) as pool:
         jobs = {k: pool.submit(get_json, *v) for k, v in {
             "stations": (f"{SLF}/imis/stations", "SLF-Stationen"),
             "daily": (f"{SLF}/imis/daily-snow?period_in_days=7", "SLF-Tageswerte"),
             "plots": (f"{SLF}/study-plot/stations", "SLF-Messfelder"),
-            "plot_values": (f"{SLF}/study-plot/measurements", "SLF-Messfelder"),
             "bulletin": (BULLETIN, "SLF-Lawinenbulletin")}.items()}
-        smn_job = pool.submit(smn_stations)
+        smn_job, points_job, map_job = pool.submit(smn_stations), pool.submit(mch_points), pool.submit(slf_snow_map)
         history = dict(zip(codes, pool.map(smn_history, codes)))
         history.update(zip(slf_codes, pool.map(imis_history, slf_codes)))
         raw = {k: j.result() for k, j in jobs.items()}
-        smn = smn_job.result()
+        smn, points, snow_map = smn_job.result(), points_job.result(), map_job.result()
 
     imis = {s["code"]: s for s in raw["stations"]}
+    valleys = {**{s["code"]: s for s in raw["plots"]}, **smn}
     daily = {}
     for r in sorted(raw["daily"], key=lambda r: r["measure_date"]):
         daily.setdefault(r["station_code"], []).append(r)
-    depth = {c: rows[-1]["HS"] for c, rows in daily.items() if rows[-1].get("HS") is not None}
-    points = [{**s, "hs": depth[c]} for c, s in imis.items() if s["type"] == "SNOW_FLAT" and c in depth]
-    plots = {s["code"]: s for s in raw["plots"]}
-    points += [{**plots[r["station_code"]], "hs": r["HS"]} for r in raw["plot_values"]
-               if r["station_code"] in plots and r.get("HS") is not None]
-    for r in raw["plot_values"]:
-        history[r["station_code"]] = {datetime.fromisoformat(r["measure_date"][:19]): {"hs": r.get("HS")}}
-    valleys = {**plots, **smn}
-    src = {"daily": daily, "depth": depth, "history": history, "depth_points": points,
+    places = {n: (imis.get(t), valleys.get(v), smn.get(h)) for n, (t, v, h) in AREAS.items()}
+    usable = {n: p for n, p in places.items() if p[0] and p[1] and (p[2] or not AREAS[n][2])}
+    ids = sorted({nearest_point(x, points)["id"] for p in usable.values() for x in p[:2]})
+    run, mch = mch_forecast(ids)
+    src = {"daily": daily, "history": history, "points": points, "mch": mch, "map": snow_map, "blue": use_blue,
+           "depth": {c: rows[-1]["HS"] for c, rows in daily.items() if rows[-1].get("HS") is not None},
+           "terrain": json.loads((HERE / "gelaende.json").read_text(encoding="utf-8")),
            "features": raw["bulletin"]["features"]}
-
-    def job(item):
-        name, (top, valley, high) = item
-        if top not in imis or valley not in valleys or valley not in history or (high and high not in smn):
-            return None
-        return build_area(name, imis[top], valleys[valley], smn.get(high), src, refresh)
-
     with ThreadPoolExecutor(4) as pool:
-        areas = list(pool.map(job, AREAS.items()))
-    skipped = [n for n, a in zip(AREAS, areas) if not a or not a["days"]]
-    return [a for a in areas if a and a["days"]], skipped
+        areas = [a for a in pool.map(lambda i: build_area(i[0], *i[1], src, refresh), usable.items()) if a and a["days"]]
+    return areas, [n for n in AREAS if n not in {a["name"] for a in areas}]
 
 
 # --- Ausgabe ------------------------------------------------------------------
@@ -385,10 +542,14 @@ def ranking(areas, target):
 
 
 def reliability_note(rows):
-    values = sorted(d["predictability"] for _, d in rows if d["predictability"] is not None)
-    if values and values[len(values) // 2] < 30:
-        return (f"Sehr unsicher: Die Verlässlichkeit liegt im Mittel bei {values[len(values) // 2]} %. "
-                "Die Rangliste ist nur ein grober Trend. 2 bis 3 Tage vorher nochmals prüfen.")
+    if all(d["blue"] is None for _, d in rows):
+        return ("Für diesen Tag gibt es keinen Vergleich mit meteoblue. Prognosen über mehr als 5 Tage "
+                "sind nur ein grober Trend. 2 bis 3 Tage vorher nochmals prüfen.")
+    split = [a["name"] for a, d in rows if d["blue"] is not None and not same_view(d["new"], d["blue"])]
+    low = median([d["predictability"] for _, d in rows if d["predictability"] is not None] or [100])
+    if len(split) > len(rows) / 3 or low < 30:
+        return (f"Unsicher: In {len(split)} von {len(rows)} Gebieten sind sich MeteoSchweiz und meteoblue beim "
+                "Neuschnee nicht einig. 2 bis 3 Tage vorher nochmals prüfen.")
     return ""
 
 
@@ -400,28 +561,35 @@ def danger_text(level):
     return f"{level[0]} {level[1]}" if level else "keine Angabe"
 
 
-def run_text(a, d):
-    if d["run"] == "ja":
-        return f"ja, {d['hs_valley']:.0f} cm im Tal"
-    if d["run"] == "knapp":
-        return f"knapp, {d['hs_valley']:.0f} cm im Tal"
-    low = a["lowest"]
-    return "nein" + (f", {RUN_OK:.0f} cm ab ca. {round(low['elevation'], -1):.0f} m" if low else "")
+def run_text(d):
+    """Urteil und Erklärung zur Talabfahrt."""
+    if d["run"] is None:
+        return "keine Angabe", ""
+    verdict, limit = d["run"]
+    if limit is None:
+        return "nein", "auch oben zu wenig"
+    if verdict == "ja":
+        return "ja", "bis ins Tal"
+    return verdict, f"dünn unter {limit} m" if verdict == "knapp" else f"bis ca. {limit} m"
 
 
-def percent(d):
-    return f"{d['predictability']} %" if d["predictability"] is not None else "?"
+def compare_text(d):
+    """Vergleich mit meteoblue: Urteil und Neuschnee."""
+    if d["blue"] is None:
+        return "", ""
+    return ("einig" if same_view(d["new"], d["blue"]) else "uneinig"), f"{d['blue']:.0f} cm"
 
 
 def print_table(rows, target, top):
     print(f"\nSchneeverhältnisse am {label(target)}{target.year}, meister Neuschnee zuerst\n")
     print(f"{'Gebiet':<16}{'Berg/Tal':>12} {'Neu 3 T.':>9} {'Sonne':>6}  {'Böen':<13}{'Taupunkt':>8}  "
-          f"{'Schneezustand':<24}{'Abfahrt ins Tal':<27}{'Progn.':>6}  Lawinen HEUTE")
+          f"{'Schneezustand':<24}{'Abfahrt ins Tal':<25}{'meteoblue':<15}  Lawinen HEUTE")
     for a, d in rows[:top]:
         gust = f"{'⚑' * wind_flags(d['gust']):<3} {d['gust']:.0f} km/h"
         heights = f"{a['top']['elevation']:.0f}/{a['valley']['elevation']:.0f}"
         print(f"{a['name']:<16}{heights:>12} {d['new']:>6.0f} cm {d['sun']:>4.1f} h  {gust:<13}"
-              f"{degrees(d['dew']):>7}°  {d['condition']:<24}{run_text(a, d):<27}{percent(d):>6}  "
+              f"{degrees(d['dew']):>7}°  {d['condition']:<24}{', '.join(filter(None, run_text(d))):<25}"
+              f"{' '.join(compare_text(d)):<15}  "
               f"{danger_text(a['danger'])}{'  ! viel Neuschnee' if d['new'] >= NEW_SNOW_WARNING else ''}")
     if reliability_note(rows):
         print("\n" + reliability_note(rows))
@@ -468,7 +636,8 @@ def write_report(areas, rows, target, path):
     lines = []
     for a, d in rows:
         warn = "<small>⚠ viel Neuschnee</small>" if d["new"] >= NEW_SNOW_WARNING else ""
-        run, _, detail = run_text(a, d).partition(", ")
+        run, detail = run_text(d)
+        view, blue = compare_text(d)
         seen = f"{degrees(a['measured_dew'])} °C" if a["measured_dew"] is not None else "keine Messung"
         seen = f'<span title="{e(a["dew_source"])}">{seen}</span>'
         lines.append(
@@ -479,7 +648,7 @@ def write_report(areas, rows, target, path):
             f"<td>{flag_svg(d['gust'])}{d['gust']:.0f} km/h<small>{degrees(d['temp'])} °C</small></td>"
             f"<td><b>{e(d['condition'])}</b><small>Taupunkt {degrees(d['dew'])} °C, zuletzt max. {seen}</small></td>"
             f"<td><b>{run}</b><small>{e(detail)}</small></td>"
-            f"<td>{percent(d)}</td><td>{e(danger_text(a['danger']))}{warn}</td></tr>")
+            f"<td>{f'<b>{view}</b><small>{blue}</small>' if view else '–'}</td><td>{e(danger_text(a['danger']))}{warn}</td></tr>")
     grid = []
     for a, _ in rows:
         by = {d["date"]: d for d in a["days"]}
@@ -491,7 +660,7 @@ def write_report(areas, rows, target, path):
                 continue
             bg, ink = heat(d["new"])
             tip = (f"{a['name']}, {label(day)}: {d['new']:.0f} cm Neuschnee, {d['sun']:.1f} h Sonne, "
-                   f"Böen {d['gust']:.0f} km/h, {d['condition']}, Talabfahrt {run_text(a, d)}")
+                   f"Böen {d['gust']:.0f} km/h, {d['condition']}, Talabfahrt {' '.join(run_text(d))}")
             cells += (f'<td class="cell{" sel" if day == target else ""}" title="{e(tip)}" '
                       f'style="background:{bg};color:{ink}"><b>{d["new"]:.0f} cm</b>'
                       f'<small>{flag_svg(d["gust"])}☀ {d["sun"]:.0f} h</small></td>')
@@ -508,7 +677,7 @@ nicht für den Tourentag. Neuschnee und Wind können sie stark erhöhen. Vor jed
 <a href="https://www.slf.ch/de/lawinenbulletin-und-schneesituation/">Lawinenbulletin</a> lesen.</p>
 {f'<p class="note">{e(note)}</p>' if note else ""}
 <div class="scroll"><table class="list"><tr><th>Gebiet</th><th>Neuschnee</th><th>Sonne</th><th>Böen am Berg</th>
-<th>Schneezustand am Berg</th><th>Abfahrt ins Tal</th><th>Verlässlichkeit</th><th>Lawinen heute</th></tr>{''.join(lines)}</table></div>
+<th>Schneezustand am Berg</th><th>Abfahrt ins Tal</th><th>meteoblue</th><th>Lawinen heute</th></tr>{''.join(lines)}</table></div>
 <p class="sub">Windfahnen: {flag_svg(30)}20 bis 40 km/h &nbsp; {flag_svg(60)}40 bis 80 km/h &nbsp; {flag_svg(90)}über 80 km/h</p>
 <h2>Wochenverlauf</h2><p class="sub">Je dunkler, desto mehr Neuschnee. Umrandet ist der gewählte Tag.</p>
 <div class="scroll"><table class="heat"><tr><th>Gebiet</th>{''.join(f'<th>{label(d)}</th>' for d in dates)}</tr>{''.join(grid)}</table></div>
@@ -516,25 +685,28 @@ nicht für den Tourentag. Neuschnee und Wind können sie stark erhöhen. Vor jed
 <li><b>Schneezustand:</b> Erreicht der Taupunkt 0 °C oder regnet es, wird der Schnee nass und danach hart. Er gilt erst nach
 {FRESH_COVER:.0f} cm Neuschnee wieder als pulvrig. Ab {WARM:.0f} °C Lufttemperatur bleibt Pulver nur schattseitig. Bis heute zählen Messwerte
 von MeteoSchweiz, wo eine Station auf ähnlicher Höhe steht ({e(mch)}). In den übrigen Gebieten misst die SLF-Station am Berg. Danach zählt die Prognose. «Zuletzt» meint die letzten 72 Stunden.</li>
-<li><b>Abfahrt ins Tal:</b> «ja» ab {RUN_OK:.0f} cm Schnee an der Talstation (im Val d'Hérens ist das Arolla, bei Olivone Campo Blenio), «knapp» ab {RUN_THIN:.0f} cm. Bei «nein» steht die tiefste SLF-Station im Umkreis
-von {NEARBY_KM} km, die heute mindestens {RUN_OK:.0f} cm misst. Das ist ein Anhaltspunkt, keine genaue Schneegrenze.</li></ul>
-<p class="sub">Quellen: meteoblue (Prognose), MeteoSchweiz (Messwerte), WSL-Institut für Schnee- und Lawinenforschung SLF
-(Messwerte und Bulletin, CC BY 4.0). Die Werte gelten für die Messstationen, nicht für das ganze Gebiet.</p></html>""", encoding="utf-8")
+<li><b>Abfahrt ins Tal:</b> Grundlage ist die Schneehöhenkarte des SLF (250 m), gemittelt pro 100 Höhenmeter zwischen Berg und Tal
+und mit der Prognose bis zum Tourentag fortgeschrieben. «bis ca. 1500 m» heisst: Darunter liegt im Mittel zu wenig Schnee. Schattenhänge
+haben oft mehr, Sonnenhänge weniger. Im Val d'Hérens ist das Tal Arolla, bei Olivone Campo Blenio.</li>
+<li><b>meteoblue:</b> Neuschnee nach der zweiten Prognose. «einig» heisst, der Unterschied beträgt höchstens 5 cm oder 35 %.</li></ul>
+<p class="sub">Quellen: MeteoSchweiz (Prognose und Messwerte), meteoblue (Vergleich), <a href="https://www.slf.ch">WSL-Institut für Schnee- und Lawinenforschung SLF</a>
+(Messwerte und Bulletin, CC BY 4.0; Schneehöhenkarte), swisstopo (Höhenmodell). Die Werte gelten für die Messstationen, nicht für das ganze Gebiet.</p></html>""", encoding="utf-8")
 
 
 def main():
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser(description="Schneeverhältnisse für Skitouren")
-    p.add_argument("--datum", type=date.fromisoformat, help="Tourentag JJJJ-MM-TT (Standard: letzter Prognosetag)")
+    p.add_argument("--datum", type=date.fromisoformat, help="Tourentag JJJJ-MM-TT (Standard: in 7 Tagen)")
     p.add_argument("--top", type=int, default=len(AREAS), help="Anzahl Gebiete in der Tabelle")
-    p.add_argument("--neu", action="store_true", help="Prognose neu abrufen (braucht Credits)")
+    p.add_argument("--neu", action="store_true", help="meteoblue neu abrufen (braucht Credits)")
+    p.add_argument("--ohne-meteoblue", action="store_true", help="nur MeteoSchweiz, braucht keinen Schlüssel")
     args = p.parse_args()
-    areas, skipped = load(args.neu)
+    areas, skipped = load(args.neu, not args.ohne_meteoblue)
     dates = sorted({d["date"] for a in areas for d in a["days"]})
     if not dates:
         raise SystemExit("Die Prognose enthält keinen vollständigen Tourentag.")
-    target = args.datum or dates[-1]
+    target = args.datum or min(dates[-1], date.today() + timedelta(days=7))
     if target not in dates:
         raise SystemExit(f"Kein Resultat für {target}. Möglich: {dates[0]} bis {dates[-1]}.")
     rows = ranking(areas, target)

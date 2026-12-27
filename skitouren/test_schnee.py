@@ -1,3 +1,4 @@
+import json
 import unittest
 from datetime import datetime, timedelta
 
@@ -41,8 +42,33 @@ class Model(unittest.TestCase):
         self.assertEqual(state({64: (5, 3, 0, 0)}), "pulvrig")       # erst nach der Tour
         self.assertEqual(s.snow_state([], START, END), ("unbekannt", None))
 
-    def test_valley_run(self):
-        self.assertEqual([s.valley_run(x) for x in (0, 10, 29, 30)], ["nein", "knapp", "knapp", "ja"])
+    def test_run_limit(self):
+        self.assertEqual(s.run_limit({1000: 20, 1100: 30, 1200: 50}), ("ja", 1000))
+        self.assertEqual(s.run_limit({1000: 6, 1100: 20, 1200: 50}), ("knapp", 1100))
+        self.assertEqual(s.run_limit({1000: 0, 1100: 20, 1200: 50}), ("nein", 1100))
+        self.assertEqual(s.run_limit({1000: 40, 1100: 2, 1200: 50}), ("nein", 1200))    # Lücke dazwischen
+        self.assertEqual(s.run_limit({1000: 0, 1100: 3}), ("nein", None))
+
+    def test_snow_bands(self):
+        points = [[0, 0, 1010 + i] for i in range(4)] + [[1, 0, 1150]] * 3 + [[2, 0, 1250]] * 5
+        self.assertEqual(s.snow_bands(points, lambda x, y: {0: 8.0, 1: 9.0, 2: None}[x]), {1000: 8.0})
+
+    def test_map_values_and_terrain(self):
+        self.assertEqual([s.red_to_cm(v) for v in (0, 255)], [0.0, 400.0])
+        terrain = json.loads((s.HERE / "gelaende.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(terrain), set(s.AREAS))
+
+    def test_between_and_agreement(self):
+        low = [{"time": T0, "temperature": 4, "precipitation": 2}]
+        high = [{"time": T0, "temperature": -4, "precipitation": 4}]
+        h = s.between(low, high, 0.5)[0]
+        self.assertEqual((h["temperature"], h["precipitation"], h["snowfraction"]), (0, 3, 1))
+        self.assertTrue(s.same_view(2, 6) and s.same_view(30, 40))
+        self.assertFalse(s.same_view(3, 21))
+
+    def test_swiss_time(self):
+        self.assertEqual([s.utc_offset(datetime(2027, *x)).seconds // 3600 for x in
+                          ((1, 1), (3, 28, 0), (3, 28, 1), (7, 1), (10, 31, 0), (10, 31, 1))], [1, 1, 2, 2, 2, 1])
 
     def test_no_negative_zero(self):
         self.assertEqual([s.degrees(x) for x in (-0.3, 0.2, -1.6)], ["0", "0", "-2"])
