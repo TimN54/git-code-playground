@@ -26,7 +26,7 @@ Das Skript zeigt eine Tabelle und schreibt `bericht.html` mit der Wochenübersic
 | Spalte | Bedeutung | Quelle |
 |---|---|---|
 | Neuschnee | Summe der 72 Stunden vor 8 Uhr am Tourentag, am Berg | SLF (gemessen), MeteoSchweiz |
-| Sonne | Sonnenstunden am Berg | MeteoSchweiz |
+| Sonne | Sonnenstunden, mittlerer Wert der 5 nächsten Punkte über 1800 m | MeteoSchweiz |
 | Böen | stärkste Böe von 6 bis 15 Uhr: eine Fahne ab 20, zwei ab 40, drei über 80 km/h | MeteoSchweiz |
 | Schneezustand | Taupunkt ab 0 °C oder Regen: nicht mehr pulvrig, bis 10 cm Neuschnee darauf liegen. Lufttemperatur ab 2 °C: Pulver nur schattseitig | MeteoSchweiz oder SLF (gemessen), Prognose |
 | Abfahrt ins Tal | bis auf welche Höhe genug Schnee liegt, geprüft pro 100 Höhenmeter | Schneehöhenkarte des SLF, fortgeschrieben mit MeteoSchweiz |

@@ -9,11 +9,13 @@ Das Resultat beschreibt den Schnee, NICHT die Sicherheit einer Tour.
 import argparse
 import csv
 import html
+import http.client
 import io
 import json
 import math
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -67,6 +69,7 @@ MELT = 0.055                 # cm Schneehöhe pro Stunde und Grad über 0 °C
 # rund 30 cm, 5 cm rund 10 cm (Vergleich mit 91 Stationen unter 1800 m am 27.12.2026).
 RUN_OK, RUN_THIN = 15.0, 5.0
 BAND, BAND_POINTS = 100, 4       # Höhenstufen in m, Mindestzahl Geländepunkte pro Stufe
+SUN_MIN_ELEVATION, SUN_POINTS = 1800, 5
 LAPSE = 0.0055                   # °C pro Meter Höhenunterschied
 DEW_GAP = 3.0                    # Taupunkt unter der Temperatur, wenn die Feuchte fehlt
 FRESH_COVER = 10.0           # cm Neuschnee decken eine alte Kruste zu
@@ -201,19 +204,25 @@ def snow_on_day(forecast_snow, day):
 # --- Daten holen ------------------------------------------------------------
 
 def get(url, name):
-    """Lädt eine Datei. `name` steht in Fehlermeldungen, damit der Schlüssel nie erscheint."""
+    """Lädt eine Datei, bei Verbindungsabbruch bis zu dreimal.
+
+    `name` steht in Fehlermeldungen, damit der Schlüssel nie erscheint.
+    """
     req = urllib.request.Request(url, headers={"User-Agent": "skitouren-schnee/1.0"})
-    try:
-        with urllib.request.urlopen(req, timeout=60) as r:
-            return r.read()
-    except urllib.error.HTTPError as e:
+    for attempt in range(1, 4):
         try:
-            detail = json.load(e).get("error_message", "")
-        except ValueError:
-            detail = ""
-        raise SystemExit(f"Fehler bei {name}: HTTP {e.code} {detail}") from None
-    except (urllib.error.URLError, TimeoutError) as e:
-        raise SystemExit(f"{name} nicht erreichbar: {getattr(e, 'reason', e)}") from None
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            try:
+                detail = json.load(e).get("error_message", "")
+            except ValueError:
+                detail = ""
+            raise SystemExit(f"Fehler bei {name}: HTTP {e.code} {detail}") from None
+        except (OSError, http.client.HTTPException) as e:
+            if attempt == 3:
+                raise SystemExit(f"{name} nicht erreichbar: {getattr(e, 'reason', e)}") from None
+            time.sleep(2 * attempt)
 
 
 def get_json(url, name):
@@ -299,6 +308,22 @@ def mch_points():
 def nearest_point(place, points):
     """Prognosepunkt mit ähnlicher Höhe: 1 km Distanz zählt wie 40 m Höhe."""
     return min(points, key=lambda q: abs(q["elevation"] - place["elevation"]) + 40 * km(q, place))
+
+
+def sun_points(place, points):
+    """Die nächsten Punkte in der Höhe. Ein einzelner kann den ganzen Tag im Bergschatten liegen."""
+    return sorted((p for p in points if p["elevation"] >= SUN_MIN_ELEVATION), key=lambda p: km(p, place))[:SUN_POINTS]
+
+
+def sun_hours(ids, data, day):
+    """Sonnenstunden an einem Tag: mittlerer Wert (Median) der Punkte."""
+    sums = {i: 0.0 for i in ids}
+    for i in ids:
+        for text, v in data[i].items():
+            t = datetime.strptime(text, "%Y%m%d%H%M")
+            if (t + utc_offset(t)).date() == day:
+                sums[i] += v.get("sun", 0.0) / 60
+    return median(sums.values())
 
 
 def mch_forecast(ids):
@@ -438,6 +463,7 @@ def build_area(name, top, valley, high, src, refresh):
     now = now_utc + offset
     point = nearest_point(top, src["points"])
     hours = mch_hours(point, top["elevation"], src["mch"])
+    sun_ids = [p["id"] for p in sun_points(top, src["points"])]
     valley_hours = mch_hours(nearest_point(valley, src["points"]), valley["elevation"], src["mch"])
 
     blue, humidity, blue_snow, blue_days, predictability = None, {}, [], set(), {}
@@ -490,7 +516,7 @@ def build_area(name, top, valley, high, src, refresh):
             "date": d, "new": snow_72h(past, new_top, start),
             "day_new": snow_on_day(new_top, d),
             "blue": snow_72h(past, blue_snow, start) if d in blue_days else None,
-            "sun": sum(h["sun"] for h in hours if h["time"].date() == d) / 60,
+            "sun": sun_hours(sun_ids, src["mch"], d),
             "gust": max(h["gust"] for h in hours if start - timedelta(hours=2) <= h["time"] < end),
             "condition": snow_state(events, start, end)[0], "dew": max(dew(h) for h in tour),
             "hs": depth_top[d], "run": run, "temp": sum(h["temperature"] for h in tour) / len(tour),
@@ -524,7 +550,8 @@ def load(refresh, use_blue):
         daily.setdefault(r["station_code"], []).append(r)
     places = {n: (imis.get(t), valleys.get(v), smn.get(h)) for n, (t, v, h) in AREAS.items()}
     usable = {n: p for n, p in places.items() if p[0] and p[1] and (p[2] or not AREAS[n][2])}
-    ids = sorted({nearest_point(x, points)["id"] for p in usable.values() for x in p[:2]})
+    ids = sorted({nearest_point(x, points)["id"] for p in usable.values() for x in p[:2]}
+                 | {q["id"] for p in usable.values() for q in sun_points(p[0], points)})
     run, mch = mch_forecast(ids)
     src = {"daily": daily, "history": history, "points": points, "mch": mch, "map": snow_map, "blue": use_blue,
            "depth": {c: rows[-1]["HS"] for c, rows in daily.items() if rows[-1].get("HS") is not None},
@@ -691,6 +718,7 @@ nicht für den Tourentag. Neuschnee und Wind können sie stark erhöhen. Vor jed
 <li><b>Schneezustand:</b> Erreicht der Taupunkt 0 °C oder regnet es, wird der Schnee nass und danach hart. Er gilt erst nach
 {FRESH_COVER:.0f} cm Neuschnee wieder als pulvrig. Ab {WARM:.0f} °C Lufttemperatur bleibt Pulver nur schattseitig. Bis heute zählen Messwerte
 von MeteoSchweiz, wo eine Station auf ähnlicher Höhe steht ({e(mch)}). In den übrigen Gebieten misst die SLF-Station am Berg. Danach zählt die Prognose. «Zuletzt» meint die letzten 72 Stunden.</li>
+<li><b>Sonne:</b> Mittlerer Wert der {SUN_POINTS} nächsten Prognosepunkte über {SUN_MIN_ELEVATION} m, weil ein einzelner Punkt im Bergschatten liegen kann.</li>
 <li><b>Abfahrt ins Tal:</b> Grundlage ist die Schneehöhenkarte des SLF (250 m), gemittelt pro 100 Höhenmeter zwischen Berg und Tal
 und mit der Prognose bis zum Tourentag fortgeschrieben. «bis ca. 1500 m» heisst: Darunter liegt im Mittel zu wenig Schnee. Schattenhänge
 haben oft mehr, Sonnenhänge weniger. Im Val d'Hérens ist das Tal Arolla, bei Olivone Campo Blenio.</li>

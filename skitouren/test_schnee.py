@@ -1,5 +1,7 @@
+import io
 import json
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta
 
 import schnee as s
@@ -87,6 +89,16 @@ class Model(unittest.TestCase):
         new = [(datetime(2027, 1, 1, 23), 4), (datetime(2027, 1, 2, 0), 5), (datetime(2027, 1, 2, 23), 6),
                (datetime(2027, 1, 3, 0), 7)]
         self.assertEqual(s.snow_on_day(new, datetime(2027, 1, 2).date()), 11)
+
+    def test_download_is_retried(self):
+        answers = [ConnectionResetError(), io.BytesIO(b"ok")]
+        with mock.patch.object(s.urllib.request, "urlopen", side_effect=answers), mock.patch.object(s.time, "sleep"):
+            self.assertEqual(s.get("https://example.org", "Test"), b"ok")
+
+    def test_sun_ignores_shaded_point(self):
+        data = {"a": {"202701041000": {"sun": 0}}, "b": {"202701041000": {"sun": 60}, "202701050000": {"sun": 60}},
+                "c": {"202701041000": {"sun": 60}, "202701041100": {"sun": 60}}}
+        self.assertEqual(s.sun_hours(list("abc"), data, datetime(2027, 1, 4).date()), 1)
 
     def test_region(self):
         f = [{"geometry": {"type": "Polygon", "coordinates": [[[0, 0], [2, 0], [2, 2], [0, 2], [0, 0]]]},
