@@ -25,6 +25,8 @@ Das Skript zeigt eine Tabelle und schreibt `bericht.html` mit der Wochenübersic
 
 | Spalte | Bedeutung | Quelle |
 |---|---|---|
+| Bewertung | 0 bis 10: viel Neuschnee bis ins Tal, danach viel Sonne und wenig Wind. Geometrisches Mittel der drei Teile, ein schlechter Teil senkt die Note also stark. Ohne Lawinengefahr | alle |
+| Neuschnee im Tal | gleiche Summe an der Talstation | Neuschneekarten des SLF, MeteoSchweiz |
 | Neuschnee | Summe der 72 Stunden vor 8 Uhr am Tourentag, am Berg | SLF (gemessen), MeteoSchweiz |
 | Sonne | Sonnenstunden, mittlerer Wert der 5 nächsten Punkte über 1800 m | MeteoSchweiz |
 | Böen | stärkste Böe von 6 bis 15 Uhr: eine Fahne ab 20, zwei ab 40, drei über 80 km/h | MeteoSchweiz |

@@ -108,6 +108,17 @@ class Model(unittest.TestCase):
         self.assertEqual(rain, {datetime(2026, 12, 31, 9): 2, datetime(2026, 12, 31, 10): 6, datetime(2026, 12, 31, 11): 0})
         self.assertEqual(s.spread_day(3, [{"rain": 0, "rain_high": 0}] * 3), [1, 1, 1])
 
+    def test_rating(self):
+        self.assertAlmostEqual(s.rate(30, 15, 5, 20)["total"], 10)
+        self.assertAlmostEqual(s.rate(60, 40, 8, 0)["total"], 10)
+        self.assertEqual([s.rate(*x)["total"] for x in ((0, 0, 8, 0), (40, 20, 0, 0), (40, 20, 8, 80))], [0, 0, 0])
+        self.assertGreater(s.rate(20, 15, 4, 20)["total"], s.rate(20, 0, 4, 20)["total"])    # Schnee bis ins Tal
+
+    def test_web_mercator(self):
+        x, y = s.web_mercator({"lon": 8.0, "lat": 46.5})
+        self.assertAlmostEqual(x, 890555.93, 1)
+        self.assertAlmostEqual(y, 5860840.0, delta=2500)
+
     def test_region(self):
         f = [{"geometry": {"type": "Polygon", "coordinates": [[[0, 0], [2, 0], [2, 2], [0, 2], [0, 0]]]},
               "properties": {"regions": [{"name": "A"}],
