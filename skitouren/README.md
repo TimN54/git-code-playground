@@ -14,6 +14,7 @@
 ```bash
 python3 schnee.py                      # in 7 Tagen
 python3 schnee.py --datum 2027-01-02   # bestimmter Tag
+python3 schnee.py --ab 2027-01-01      # Bewertung ab diesem Tag statt ab dem nächsten
 python3 schnee.py --ohne-meteoblue     # nur MeteoSchweiz, braucht keinen Schlüssel
 python3 schnee.py --neu                # meteoblue neu abrufen statt Tageskopie
 python3 -m unittest test_schnee        # Tests
@@ -25,7 +26,7 @@ Das Skript zeigt eine Tabelle und schreibt `bericht.html` mit der Wochenübersic
 
 | Spalte | Bedeutung | Quelle |
 |---|---|---|
-| Bewertung | 0 bis 10: viel Neuschnee bis ins Tal, danach viel Sonne und wenig Wind. Geometrisches Mittel der drei Teile, ein schlechter Teil senkt die Note also stark. Ohne Lawinengefahr | alle |
+| Bewertung | eine Note von 0 bis 10 pro Gebiet über 5 Tage: Neuschnee am Berg und im Tal und Sonne summiert, Böen je zur Hälfte tagsüber und während des Schneefalls. Geometrisches Mittel der drei Teile, ein schlechter Teil senkt die Note also stark. Ohne Lawinengefahr | alle |
 | Neuschnee im Tal | gleiche Summe an der Talstation | Neuschneekarten des SLF, MeteoSchweiz |
 | Neuschnee | Summe der 72 Stunden vor 8 Uhr am Tourentag, am Berg | SLF (gemessen), MeteoSchweiz |
 | Sonne | Sonnenstunden, mittlerer Wert der 5 nächsten Punkte über 1800 m | MeteoSchweiz |

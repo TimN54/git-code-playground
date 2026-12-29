@@ -109,10 +109,22 @@ class Model(unittest.TestCase):
         self.assertEqual(s.spread_day(3, [{"rain": 0, "rain_high": 0}] * 3), [1, 1, 1])
 
     def test_rating(self):
-        self.assertAlmostEqual(s.rate(30, 15, 5, 20)["total"], 10)
-        self.assertAlmostEqual(s.rate(60, 40, 8, 0)["total"], 10)
-        self.assertEqual([s.rate(*x)["total"] for x in ((0, 0, 8, 0), (40, 20, 0, 0), (40, 20, 8, 80))], [0, 0, 0])
-        self.assertGreater(s.rate(20, 15, 4, 20)["total"], s.rate(20, 0, 4, 20)["total"])    # Schnee bis ins Tal
+        self.assertAlmostEqual(s.rate(30, 15, 15, 20)["total"], 10)
+        self.assertAlmostEqual(s.rate(60, 40, 30, 0)["total"], 10)
+        self.assertEqual([s.rate(*x)["total"] for x in ((0, 0, 20, 0), (40, 20, 0, 0), (40, 20, 20, 80))], [0, 0, 0])
+        self.assertGreater(s.rate(20, 15, 9, 20)["total"], s.rate(20, 0, 9, 20)["total"])    # Schnee bis ins Tal
+
+    def test_period_rating_sums_days(self):
+        days = [{"date": i, "day_new": 6, "day_new_valley": 3, "sun": 3, "gust": g, "snow_wind": 6 * 60} for i, g in enumerate((10, 30, 20, 20, 20, 99))]
+        good, short = {"name": "A", "days": days}, {"name": "B", "days": days[:3]}
+        x, = s.period_rating([short, good], [0, 1, 2, 3, 4])
+        self.assertEqual((x["area"]["name"], x["day_new"], x["day_new_valley"], x["sun"], x["gust"], x["gust_max"]), ("A", 30, 15, 15, 20, 30))
+        self.assertEqual((x["snow_gust"], x["rating"]["Wind"]), (60, 5))    # ruhig am Tag, Sturm beim Schneefall
+
+    def test_snowfall_wind(self):
+        hours = [{"time": T0 + timedelta(hours=i), "gust": g} for i, g in enumerate((10, 50, 90))]
+        snow = [(h["time"], cm) for h, cm in zip(hours, (1, 3, 0))]
+        self.assertEqual(s.snowfall_wind(snow, hours, T0.date()), 160)
 
     def test_web_mercator(self):
         x, y = s.web_mercator({"lon": 8.0, "lat": 46.5})

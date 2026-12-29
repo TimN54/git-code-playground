@@ -74,9 +74,10 @@ MELT = 0.055                 # cm Schneehöhe pro Stunde und Grad über 0 °C
 # rund 30 cm, 5 cm rund 10 cm (Vergleich mit 91 Stationen unter 1800 m am 27.12.2026).
 RUN_OK, RUN_THIN = 15.0, 5.0
 BAND, BAND_POINTS = 100, 4       # Höhenstufen in m, Mindestzahl Geländepunkte pro Stufe
-# Bewertung: Wert für 0 Punkte und Wert für 10 Punkte
-RATE_TOP_SNOW, RATE_VALLEY_SNOW = (0, 30), (0, 15)      # cm Neuschnee in 3 Tagen am Berg und im Tal
-RATE_SUN, RATE_GUST = (0, 5), (60, 20)                  # Sonnenstunden und km/h am Tourentag
+# Bewertung über mehrere Tage: Wert für 0 Punkte und Wert für 10 Punkte
+RATE_DAYS = 5
+RATE_TOP_SNOW, RATE_VALLEY_SNOW = (0, 30), (0, 15)      # Summe Neuschnee in cm am Berg und im Tal
+RATE_SUN, RATE_GUST = (0, 15), (60, 20)                 # Summe Sonnenstunden, Böen in km/h (tagsüber und beim Schneefall)
 SUN_MIN_ELEVATION, SUN_POINTS = 1800, 5
 LAPSE = 0.0055                   # °C pro Meter Höhenunterschied
 DEW_GAP = 3.0                    # Taupunkt unter der Temperatur, wenn die Feuchte fehlt
@@ -204,17 +205,27 @@ def snow_72h(past, forecast_snow, start):
     return sum(cm for t, cm in past + forecast_snow if since < t < start)
 
 
-def rate(new, new_valley, sun, gust):
-    """Bewertung von 0 bis 10: viel Neuschnee bis ins Tal, danach viel Sonne und wenig Wind.
+def rate(new, new_valley, sun, gust, snow_gust=None):
+    """Bewertung von 0 bis 10: viel Neuschnee bis ins Tal, viel Sonne und wenig Wind.
 
+    Der Wind zählt je zur Hälfte tagsüber und während des Schneefalls (None: kein Schneefall).
     Gesamtnote ist das geometrische Mittel: Ist ein Teil schlecht, hilft der Rest nur wenig.
     """
     def part(value, scale):
         zero, full = scale
         return 10 * clamp((value - zero) / (full - zero))
     snow = (part(new, RATE_TOP_SNOW) + part(new_valley, RATE_VALLEY_SNOW)) / 2
-    parts = {"Schnee": snow, "Sonne": part(sun, RATE_SUN), "Wind": part(gust, RATE_GUST)}
+    wind = part(gust, RATE_GUST)
+    if snow_gust is not None:
+        wind = (wind + part(snow_gust, RATE_GUST)) / 2
+    parts = {"Schnee": snow, "Sonne": part(sun, RATE_SUN), "Wind": wind}
     return {"total": math.prod(parts.values()) ** (1 / 3), **parts}
+
+
+def snowfall_wind(forecast_snow, hours, day):
+    """Böen mal Neuschnee, summiert über einen Kalendertag. Geteilt durch den Neuschnee ergibt das die Böen beim Schneefall."""
+    gust = {h["time"]: h["gust"] for h in hours}
+    return sum(cm * gust[t] for t, cm in forecast_snow if t.date() == day)
 
 
 def snow_on_day(forecast_snow, day):
@@ -592,8 +603,9 @@ def build_area(name, top, valley, high, src, refresh):
         sun = sun_hours(sun_ids, src["mch"], d)
         gust = max(h["gust"] for h in hours if start - timedelta(hours=2) <= h["time"] < end)
         days.append({
-            "date": d, "new": new, "new_valley": new_low, "rating": rate(new, new_low, sun, gust),
-            "day_new": snow_on_day(new_top, d),
+            "date": d, "new": new, "new_valley": new_low,
+            "day_new": snow_on_day(new_top, d), "day_new_valley": snow_on_day(new_valley, d),
+            "snow_wind": snowfall_wind(new_top, hours, d),
             "blue": snow_72h(past, blue_snow, start) if d in blue_days else None,
             "sun": sun, "gust": gust,
             "condition": snow_state(events, start, end)[0], "dew": max(dew(h) for h in tour),
@@ -649,18 +661,40 @@ def label(d):
 
 
 def ranking(areas, target):
-    """Beste Bewertung zuerst, bei Gleichstand mehr Neuschnee."""
+    """Meister Neuschnee zuerst, bei Gleichstand mehr Sonne."""
     rows = [(a, d) for a in areas for d in a["days"] if d["date"] == target]
-    return sorted(rows, key=lambda r: (-round(r[1]["rating"]["total"], 1), -r[1]["new"]))
+    return sorted(rows, key=lambda r: (-round(r[1]["new"]), -r[1]["sun"]))
 
 
-def best_days(areas, count=3):
-    """Die besten Kombinationen aus Gebiet und Tag."""
-    return sorted(((a, d) for a in areas for d in a["days"]), key=lambda r: -r[1]["rating"]["total"])[:count]
+def period_rating(areas, dates):
+    """Eine Bewertung pro Gebiet über alle `dates`, beste zuerst."""
+    out = []
+    for a in areas:
+        days = [d for d in a["days"] if d["date"] in dates]
+        if len(days) < len(dates):
+            continue
+        total = {k: sum(d[k] for d in days) for k in ("day_new", "day_new_valley", "sun", "snow_wind")}
+        snow_gust = total["snow_wind"] / total["day_new"] if total["day_new"] >= 1 else None
+        gust = sum(d["gust"] for d in days) / len(days)
+        out.append({"area": a, "gust": gust, "snow_gust": snow_gust, "gust_max": max(d["gust"] for d in days), **total,
+                    "rating": rate(total["day_new"], total["day_new_valley"], total["sun"], gust, snow_gust)})
+    return sorted(out, key=lambda x: (-round(x["rating"]["total"], 1), -x["day_new"]))
 
 
-def best_text(areas):
-    return ", ".join(f"{a['name']} am {label(d['date'])} ({d['rating']['total']:.1f})" for a, d in best_days(areas))
+def period_label(dates):
+    return f"{label(dates[0])} bis {label(dates[-1])}"
+
+
+def gust_text(gust):
+    return "–" if gust is None else f"{gust:.0f}"
+
+
+def print_rating(rated, dates):
+    print(f"\nBewertung {period_label(dates)} (0 bis 10)\n")
+    print(f"{'Gebiet':<16}{'Note':>5} {'Neuschnee Berg/Tal':>20} {'Sonne':>8}  {'Böen Tag/Schneefall':<21}Lawinen HEUTE")
+    for x in rated:
+        print(f"{x['area']['name']:<16}{x['rating']['total']:>5.1f} {x['day_new']:>12.0f}/{x['day_new_valley']:<3.0f} cm "
+              f"{x['sun']:>6.0f} h  {x['gust']:>3.0f}/{gust_text(x['snow_gust']):<3} km/h         {danger_text(x['area']['danger'])}")
 
 
 def reliability_note(rows):
@@ -703,13 +737,13 @@ def compare_text(d):
 
 
 def print_table(rows, target, top):
-    print(f"\nSchneeverhältnisse am {label(target)}{target.year}, beste Bewertung zuerst (0 bis 10)\n")
-    print(f"{'Gebiet':<16}{'Note':>4} {'Berg/Tal':>10} {'Neu Berg/Tal':>13} {'Sonne':>6}  {'Böen':<13}{'Taupunkt':>8}  "
+    print(f"\nSchneeverhältnisse am {label(target)}{target.year}, meister Neuschnee zuerst\n")
+    print(f"{'Gebiet':<16}{'Berg/Tal':>12} {'Neu Berg/Tal':>13} {'Sonne':>6}  {'Böen':<13}{'Taupunkt':>8}  "
           f"{'Schneezustand':<24}{'Abfahrt ins Tal':<25}{'meteoblue':<15}  Lawinen HEUTE")
     for a, d in rows[:top]:
         gust = f"{'⚑' * wind_flags(d['gust']):<3} {d['gust']:.0f} km/h"
         heights = f"{a['top']['elevation']:.0f}/{a['valley']['elevation']:.0f}"
-        print(f"{a['name']:<16}{d['rating']['total']:>4.1f} {heights:>10} {d['new']:>6.0f}/{d['new_valley']:<3.0f}cm {d['sun']:>4.1f} h  {gust:<13}"
+        print(f"{a['name']:<16}{heights:>12} {d['new']:>6.0f}/{d['new_valley']:<3.0f}cm {d['sun']:>4.1f} h  {gust:<13}"
               f"{degrees(d['dew']):>7}°  {d['condition']:<24}{', '.join(filter(None, run_text(d))):<25}"
               f"{' '.join(compare_text(d)):<15}  "
               f"{danger_text(a['danger'])}{'  ! viel Neuschnee' if d['new'] >= NEW_SNOW_WARNING else ''}")
@@ -752,7 +786,7 @@ def flag_svg(gust):
             f'aria-label="{n} Windfahne{"n" if n > 1 else ""}"><path d="M2 0h1v18h-1z"/>{flags}</svg>')
 
 
-def write_report(areas, rows, target, path):
+def write_report(areas, rows, target, rated, period, path):
     e = html.escape
     dates = sorted({d["date"] for a in areas for d in a["days"]})
     lines = []
@@ -766,8 +800,6 @@ def write_report(areas, rows, target, path):
         lines.append(
             f"<tr><td><b>{e(a['name'])}</b><small>Berg {a['top']['elevation']:.0f} m, "
             f"Tal {a['valley']['elevation']:.0f} m</small></td>"
-            f"<td><span class='big'>{d['rating']['total']:.1f}</span><small>Schnee {d['rating']['Schnee']:.0f}, "
-            f"Sonne {d['rating']['Sonne']:.0f},<br>Wind {d['rating']['Wind']:.0f}</small></td>"
             f"<td>{e(danger_text(a['danger']))}{warn}</td>"
             f"<td><span class='big'>{d['new']:.0f} cm</span><small>im Tal {d['new_valley']:.0f} cm</small></td>"
             f"<td><span class='big'>{d['sun']:.1f} h</span></td>"
@@ -775,6 +807,13 @@ def write_report(areas, rows, target, path):
             f"<td><b>{e(d['condition'])}</b><small>Taupunkt {degrees(d['dew'])} °C</small><small>zuletzt max. {seen}</small></td>"
             f"<td><b>{run}</b><small>{e(detail)}</small></td>"
             + (f"<td>{f'<b>{view}</b><small>{blue}</small>' if view else '–'}</td>" if compared else "") + "</tr>")
+    best = "".join(
+        f"<tr><td><b>{e(x['area']['name'])}</b></td><td><span class='big'>{x['rating']['total']:.1f}</span></td>"
+        f"<td>{e(danger_text(x['area']['danger']))}</td>"
+        f"<td><b>{x['day_new']:.0f} cm</b><small>im Tal {x['day_new_valley']:.0f} cm</small></td><td><b>{x['sun']:.0f} h</b></td>"
+        f"<td>{flag_svg(x['gust'])}{x['gust']:.0f} km/h<small>beim Schneefall {gust_text(x['snow_gust'])} km/h, stärkste {x['gust_max']:.0f} km/h</small></td>"
+        f"<td><small>Schnee {x['rating']['Schnee']:.0f}, Sonne {x['rating']['Sonne']:.0f}, Wind {x['rating']['Wind']:.0f}</small></td></tr>"
+        for x in rated)
     grid = []
     for a, _ in rows:
         by = {d["date"]: d for d in a["days"]}
@@ -789,31 +828,33 @@ def write_report(areas, rows, target, path):
                    f"Böen {d['gust']:.0f} km/h, {d['condition']}, Talabfahrt {' '.join(run_text(d))}")
             cells += (f'<td class="cell{" sel" if day == target else ""}" title="{e(tip)}" '
                       f'style="background:{bg};color:{ink}"><b>{d["day_new"]:.0f} cm</b>'
-                      f'<small>{flag_svg(d["gust"])}☀ {d["sun"]:.0f} h</small>'
-                      f'<small>Note {d["rating"]["total"]:.1f}</small></td>')
+                      f'<small>{flag_svg(d["gust"])}☀ {d["sun"]:.0f} h</small></td>')
         grid.append(f"<tr><td>{e(a['name'])}</td>{cells}</tr>")
     note = reliability_note(rows)
     mch = ", ".join(sorted(a["name"] for a in areas if a["dew_source"].startswith("MeteoSchweiz")))
     path.write_text(f"""<!DOCTYPE html><html lang="de-CH"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Schneeverhältnisse Skitouren</title>
 <style>{CSS}</style>
-<h1>Schneeverhältnisse am {label(target)}{target.year}</h1>
-<p class="sub">Berechnet am {datetime.now():%d.%m.%Y}. Sortiert nach Bewertung.</p>
-<p><b>Beste Kombinationen dieser Woche:</b> {e(best_text(areas))}</p>
+<h1>Schneeverhältnisse für Skitouren</h1>
+<p class="sub">Berechnet am {datetime.now():%d.%m.%Y}</p>
 <p class="note"><b>Die Tabelle beschreibt den Schnee, nicht die Sicherheit.</b> Die Lawinenstufe gilt für heute,
-nicht für den Tourentag. Neuschnee und Wind können sie stark erhöhen. Vor jeder Tour das aktuelle
+nicht für die kommenden Tage. Neuschnee und Wind können sie stark erhöhen. Vor jeder Tour das aktuelle
 <a href="https://www.slf.ch/de/lawinenbulletin-und-schneesituation/">Lawinenbulletin</a> lesen.</p>
+<h2>Bewertung {period_label(period)}</h2><p class="sub">Neuschnee und Sonne über {len(period)} Tage summiert, Böen tagsüber (6 bis 15 Uhr) im Mittel. Ohne Lawinengefahr.</p>
+<div class="scroll"><table class="list"><tr><th>Gebiet</th><th>Note</th><th>Lawinen heute</th><th>Neuschnee</th><th>Sonne</th><th>Böen am Berg</th><th>Punkte</th></tr>{best}</table></div>
+<h2>Details für {label(target)}{target.year}</h2><p class="sub">Sortiert nach Neuschnee der letzten 3 Tage vor der Tour.</p>
 {f'<p class="note">{e(note)}</p>' if note else ""}
-<div class="scroll"><table class="list"><tr><th>Gebiet</th><th>Bewertung</th><th>Lawinen heute</th><th>Neuschnee<br>3 Tage</th><th>Sonne</th><th>Böen am Berg</th>
+<div class="scroll"><table class="list"><tr><th>Gebiet</th><th>Lawinen heute</th><th>Neuschnee<br>3 Tage</th><th>Sonne</th><th>Böen am Berg</th>
 <th>Schneezustand am Berg</th><th>Abfahrt ins Tal</th>{"<th>meteoblue</th>" if compared else ""}</tr>{''.join(lines)}</table></div>
 <p class="sub">Windfahnen: {flag_svg(30)}20 bis 40 km/h &nbsp; {flag_svg(60)}40 bis 80 km/h &nbsp; {flag_svg(90)}über 80 km/h</p>
 <h2>Wochenverlauf</h2><p class="sub">Neuschnee am jeweiligen Tag (0 bis 24 Uhr), nicht aufsummiert. Je dunkler, desto mehr. Umrandet ist der gewählte Tag.</p>
 <div class="scroll"><table class="heat"><tr><th>Gebiet</th>{''.join(f'<th>{label(d)}</th>' for d in dates)}</tr>{''.join(grid)}</table></div>
 <h2>So sind die Angaben zu lesen</h2><ul>
-<li><b>Bewertung (0 bis 10):</b> Gut ist viel Neuschnee bis ins Tal und danach viel Sonne bei wenig Wind. Volle Punkte gibt es ab
-{RATE_TOP_SNOW[1]} cm am Berg und {RATE_VALLEY_SNOW[1]} cm im Tal (Summe der 3 Tage vor der Tour), ab {RATE_SUN[1]} h Sonne und bei Böen bis {RATE_GUST[1]} km/h am Tourentag. Keine
-Punkte gibt es ohne Schnee, ohne Sonne oder ab {RATE_GUST[0]} km/h. Ist ein Teil schlecht, sinkt die Gesamtnote stark.
-<b>Die Lawinengefahr ist nicht enthalten:</b> Gerade bei viel Neuschnee ist sie oft erhöht, trotz guter Note.</li>
+<li><b>Bewertung (0 bis 10):</b> Gut ist viel Neuschnee bis ins Tal, viel Sonne und wenig Wind über {len(period)} Tage. Volle Punkte gibt es ab
+{RATE_TOP_SNOW[1]} cm am Berg und {RATE_VALLEY_SNOW[1]} cm im Tal, ab {RATE_SUN[1]} h Sonne und bei Böen bis {RATE_GUST[1]} km/h. Beim Wind zählen je zur Hälfte
+die stärksten Böen tagsüber und die Böen während des Schneefalls am Berg, weil Wind den Neuschnee verfrachtet. Keine
+Punkte gibt es ohne Schnee, ohne Sonne oder ab {RATE_GUST[0]} km/h. Ist ein Teil schlecht, sinkt die Note stark. Ob die Sonne vor oder nach dem
+Schnee kommt, zeigt der Wochenverlauf. <b>Die Lawinengefahr ist nicht enthalten:</b> Bei viel Neuschnee ist sie oft erhöht, trotz guter Note.</li>
 <li><b>Schneezustand:</b> Erreicht der Taupunkt 0 °C oder regnet es, wird der Schnee nass und danach hart. Er gilt erst nach
 {FRESH_COVER:.0f} cm Neuschnee wieder als pulvrig. Ab {WARM:.0f} °C Lufttemperatur bleibt Pulver nur schattseitig. Bis heute zählen Messwerte
 von MeteoSchweiz, wo eine Station auf ähnlicher Höhe steht ({e(mch)}). In den übrigen Gebieten misst die SLF-Station am Berg. Danach zählt die Prognose. «Zuletzt» meint die letzten 72 Stunden.</li>
@@ -831,6 +872,7 @@ def main():
         stream.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser(description="Schneeverhältnisse für Skitouren")
     p.add_argument("--datum", type=date.fromisoformat, help="Tourentag JJJJ-MM-TT (Standard: in 7 Tagen)")
+    p.add_argument("--ab", type=date.fromisoformat, help=f"erster Tag der Bewertung über {RATE_DAYS} Tage (Standard: nächster Tourentag)")
     p.add_argument("--top", type=int, default=len(AREAS), help="Anzahl Gebiete in der Tabelle")
     p.add_argument("--neu", action="store_true", help="meteoblue neu abrufen (braucht Credits)")
     p.add_argument("--ohne-meteoblue", action="store_true", help="nur MeteoSchweiz, braucht keinen Schlüssel")
@@ -842,13 +884,17 @@ def main():
     target = args.datum or min(dates[-1], date.today() + timedelta(days=7))
     if target not in dates:
         raise SystemExit(f"Kein Resultat für {target}. Möglich: {dates[0]} bis {dates[-1]}.")
+    period = [d for d in dates if d >= (args.ab or dates[0])][:RATE_DAYS]
+    if len(period) < RATE_DAYS:
+        raise SystemExit(f"--ab ist zu spät, die Prognose reicht nur bis {dates[-1]}.")
+    rated = period_rating(areas, period)
+    print_rating(rated, period)
     rows = ranking(areas, target)
     print_table(rows, target, args.top)
-    print("Beste Kombinationen der Woche:", best_text(areas))
     if skipped:
         print("Wegen fehlender Daten ausgelassen:", ", ".join(skipped))
     out = HERE / "bericht.html"
-    write_report(areas, rows, target, out)
+    write_report(areas, rows, target, rated, period, out)
     print(f"Bericht: {out}")
 
 
