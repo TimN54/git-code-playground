@@ -38,6 +38,7 @@ Die Schwellen stehen oben im Skript. Es sind Faustregeln und noch nicht an echte
 
 - Die Neuschnee- und Windwerte gelten für den Messpunkt am Berg. Hangrichtung und Triebschnee sind nicht abgebildet.
 - Prognosen über mehr als 5 Tage sind nur ein grober Trend. meteoblue reicht 6 Tage voraus, der letzte Teil hat also keinen Vergleich.
+- Der Niederschlag ist die Tagessumme von MeteoSchweiz (`rka150p0`), dieselbe wie in der App. Die Stundenwerte (`rre150h0`) sind Mediane und dürfen nicht addiert werden, sie bestimmen nur die Verteilung über den Tag.
 - MeteoSchweiz liefert keine Feuchte. Ohne meteoblue wird der Taupunkt 3 °C unter der Temperatur angenommen.
 - Die SLF-Karte (250 m) zeigt weniger Schnee als die Messstationen, im Mittel 15 cm. Die Schwellen sind darauf abgestimmt: 15 cm auf der Karte entsprechen etwa 30 cm an der Station. An einzelnen Orten weicht sie stärker ab, am 27.12.2026 zum Beispiel im Goms.
 - Die Karte ist keine offizielle Schnittstelle und kann sich ändern. Vor einer Veröffentlichung beim SLF nachfragen: data@slf.ch

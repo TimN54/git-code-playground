@@ -30,7 +30,11 @@ SLF = "https://measurement-api.slf.ch/public/api"
 BULLETIN = "https://aws.slf.ch/api/bulletin/caaml/de/geojson"
 SNOW_MAP = "https://snow-maps-hs.slf.ch/public/hs/map/HS1D-v2/current/encoded"
 STAC = "https://data.geo.admin.ch/api/stac/v1/collections/ch.meteoschweiz.ogd-local-forecasting"
-MCH_PARAMS = {"temperature": "tre200h0", "precipitation": "rre150h0", "gust": "fu3010h1", "sun": "sre000h0"}
+MCH_PARAMS = {"temperature": "tre200h0", "rain": "rre150h0", "rain_high": "rreq90h0", "gust": "fu3010h1",
+              "sun": "sre000h0"}
+# Tagessumme in Lokalzeit, wie in der App von MeteoSchweiz. Die Stundenwerte sind Mediane der Modellläufe:
+# Solange der Zeitpunkt des Niederschlags unsicher ist, ergibt ihre Summe viel zu wenig.
+MCH_DAY_RAIN = "rka150p0"
 SMN = "https://data.geo.admin.ch/ch.meteoschweiz.ogd-smn"
 
 # Gebiet: SLF-Station am Berg (2050 bis 2700 m), Station im Tal (MeteoSchweiz, mit Ziffer am
@@ -310,6 +314,19 @@ def nearest_point(place, points):
     return min(points, key=lambda q: abs(q["elevation"] - place["elevation"]) + 40 * km(q, place))
 
 
+def rain_point(place, points):
+    """Prognosepunkt für den Niederschlag. Die Nähe zählt mehr als die Höhe: 1 km wie 200 m Höhe."""
+    return min(points, key=lambda q: abs(q["elevation"] - place["elevation"]) / 200 + km(q, place))
+
+
+def spread_day(total, hours):
+    """Verteilt die Tagessumme auf die Stunden, dort am meisten, wo Niederschlag am wahrscheinlichsten ist."""
+    weights = [h["rain"] + h["rain_high"] for h in hours]
+    if not sum(weights):
+        weights = [1.0] * len(hours)
+    return [total * w / sum(weights) for w in weights]
+
+
 def sun_points(place, points):
     """Die nächsten Punkte in der Höhe. Ein einzelner kann den ganzen Tag im Bergschatten liegen."""
     return sorted((p for p in points if p["elevation"] >= SUN_MIN_ELEVATION), key=lambda p: km(p, place))[:SUN_POINTS]
@@ -327,7 +344,11 @@ def sun_hours(ids, data, day):
 
 
 def mch_forecast(ids):
-    """Neuste MeteoSchweiz-Prognose für die Punkte: {Punkt: {Zeit in UTC: Werte}}."""
+    """Neuste MeteoSchweiz-Prognose für die Punkte.
+
+    Gibt den Lauf, {Punkt: {Zeit in UTC: Werte}} und {Punkt: {Tag in Lokalzeit: Niederschlag in mm}} zurück.
+    """
+    wanted = {*MCH_PARAMS.values(), MCH_DAY_RAIN}
     today = datetime.now(timezone.utc).date()
     runs = {}
     for day in (today, today - timedelta(days=1)):
@@ -338,16 +359,16 @@ def mch_forecast(ids):
         for name, asset in assets.items():
             run, param = name.split(".")[2:4]
             runs.setdefault(run, {})[param] = asset["href"]
-        if any(set(MCH_PARAMS.values()) <= set(v) for v in runs.values()):
+        if any(wanted <= set(v) for v in runs.values()):
             break
-    complete = [k for k, v in runs.items() if set(MCH_PARAMS.values()) <= set(v)]
+    complete = [k for k, v in runs.items() if wanted <= set(v)]
     if not complete:
         raise SystemExit("Keine vollständige Prognose von MeteoSchweiz gefunden.")
     run = max(complete)
-    path = CACHE / f"mch_{run}.json"
-    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    path = CACHE / f"mch2_{run}.json"
+    data, days = json.loads(path.read_text(encoding="utf-8")) if path.exists() else ({}, {})
     if not set(ids) <= set(data):
-        data = {i: {} for i in ids}
+        data, days = {i: {} for i in ids}, {i: {} for i in ids}
 
         def read(item):
             key, param = item
@@ -358,22 +379,42 @@ def mch_forecast(ids):
                          if f"{x[a]};{x[b]}" in data and x[v]]
 
         with ThreadPoolExecutor(4) as pool:
-            for key, rows in pool.map(read, MCH_PARAMS.items()):
+            for key, rows in pool.map(read, [*MCH_PARAMS.items(), ("day", MCH_DAY_RAIN)]):
                 for point, t, value in rows:
-                    data[point].setdefault(t, {})[key] = value
+                    if key == "day":
+                        days[point][t[:8]] = value
+                    else:
+                        data[point].setdefault(t, {})[key] = value
         CACHE.mkdir(exist_ok=True)
-        path.write_text(json.dumps(data), encoding="utf-8")
-    return run, data
+        path.write_text(json.dumps([data, days]), encoding="utf-8")
+    return run, data, days
 
 
-def mch_hours(point, elevation, data):
-    """Stundenwerte in Schweizer Zeit, Temperatur auf die gesuchte Höhe umgerechnet."""
-    out = []
+def mch_rain(point, data, days):
+    """Niederschlag pro Stunde in Schweizer Zeit, passend zur Tagessumme."""
+    by_day = {}
     for text, v in sorted(data[point["id"]].items()):
-        if len(v) == len(MCH_PARAMS):
+        if "rain" in v and "rain_high" in v:
             t = datetime.strptime(text, "%Y%m%d%H%M")
-            temp = v["temperature"] - LAPSE * (elevation - point["elevation"])
-            out.append({**v, "time": t + utc_offset(t), "temperature": temp, "snowfraction": snow_share(temp)})
+            by_day.setdefault((t + utc_offset(t)).date(), []).append({**v, "time": t + utc_offset(t)})
+    out = {}
+    for day, hours in by_day.items():
+        total = days[point["id"]].get(f"{day:%Y%m%d}")
+        if total is not None:
+            out.update(zip((h["time"] for h in hours), spread_day(total, hours)))
+    return out
+
+
+def mch_hours(place, points, data, days):
+    """Stundenwerte in Schweizer Zeit, Temperatur auf die gesuchte Höhe umgerechnet."""
+    point, rain, out = nearest_point(place, points), mch_rain(rain_point(place, points), data, days), []
+    for text, v in sorted(data[point["id"]].items()):
+        t = datetime.strptime(text, "%Y%m%d%H%M")
+        local = t + utc_offset(t)
+        if len(v) == len(MCH_PARAMS) and local in rain:
+            temp = v["temperature"] - LAPSE * (place["elevation"] - point["elevation"])
+            out.append({"time": local, "temperature": temp, "snowfraction": snow_share(temp),
+                        "precipitation": rain[local], "gust": v["gust"]})
     return out
 
 
@@ -461,10 +502,9 @@ def build_area(name, top, valley, high, src, refresh):
     now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
     offset = utc_offset(now_utc)
     now = now_utc + offset
-    point = nearest_point(top, src["points"])
-    hours = mch_hours(point, top["elevation"], src["mch"])
+    hours = mch_hours(top, src["points"], src["mch"], src["mch_days"])
     sun_ids = [p["id"] for p in sun_points(top, src["points"])]
-    valley_hours = mch_hours(nearest_point(valley, src["points"]), valley["elevation"], src["mch"])
+    valley_hours = mch_hours(valley, src["points"], src["mch"], src["mch_days"])
 
     blue, humidity, blue_snow, blue_days, predictability = None, {}, [], set(), {}
     if src["blue"]:
@@ -523,7 +563,7 @@ def build_area(name, top, valley, high, src, refresh):
             "predictability": predictability.get(d.isoformat())})
     region, danger = region_of(top, src["features"])
     return {"name": name, "region": region, "danger": danger, "top": top, "valley": valley,
-            "measured_dew": measured_dew, "dew_source": source, "point": point, "days": days}
+            "measured_dew": measured_dew, "dew_source": source, "days": days}
 
 
 def load(refresh, use_blue):
@@ -550,10 +590,10 @@ def load(refresh, use_blue):
         daily.setdefault(r["station_code"], []).append(r)
     places = {n: (imis.get(t), valleys.get(v), smn.get(h)) for n, (t, v, h) in AREAS.items()}
     usable = {n: p for n, p in places.items() if p[0] and p[1] and (p[2] or not AREAS[n][2])}
-    ids = sorted({nearest_point(x, points)["id"] for p in usable.values() for x in p[:2]}
+    ids = sorted({pick(x, points)["id"] for p in usable.values() for x in p[:2] for pick in (nearest_point, rain_point)}
                  | {q["id"] for p in usable.values() for q in sun_points(p[0], points)})
-    run, mch = mch_forecast(ids)
-    src = {"daily": daily, "history": history, "points": points, "mch": mch, "map": snow_map, "blue": use_blue,
+    _, mch, mch_days = mch_forecast(ids)
+    src = {"daily": daily, "history": history, "points": points, "mch": mch, "mch_days": mch_days, "map": snow_map, "blue": use_blue,
            "depth": {c: rows[-1]["HS"] for c, rows in daily.items() if rows[-1].get("HS") is not None},
            "terrain": json.loads((HERE / "gelaende.json").read_text(encoding="utf-8")),
            "features": raw["bulletin"]["features"]}

@@ -100,6 +100,14 @@ class Model(unittest.TestCase):
                 "c": {"202701041000": {"sun": 60}, "202701041100": {"sun": 60}}}
         self.assertEqual(s.sun_hours(list("abc"), data, datetime(2027, 1, 4).date()), 1)
 
+    def test_rain_matches_daily_total(self):
+        def hour(h, rain, high):
+            return {f"20261231{h:02d}00": {"rain": rain, "rain_high": high}}
+        data = {"x": {**hour(8, 0, 1), **hour(9, 1, 2), **hour(10, 0, 0)}}
+        rain = s.mch_rain({"id": "x"}, data, {"x": {"20261231": 8.0}})
+        self.assertEqual(rain, {datetime(2026, 12, 31, 9): 2, datetime(2026, 12, 31, 10): 6, datetime(2026, 12, 31, 11): 0})
+        self.assertEqual(s.spread_day(3, [{"rain": 0, "rain_high": 0}] * 3), [1, 1, 1])
+
     def test_region(self):
         f = [{"geometry": {"type": "Polygon", "coordinates": [[[0, 0], [2, 0], [2, 2], [0, 2], [0, 0]]]},
               "properties": {"regions": [{"name": "A"}],
