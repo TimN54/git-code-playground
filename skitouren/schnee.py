@@ -50,6 +50,7 @@ AREAS = {
     "Verbier": ("ATT2", "MOB", "ATT"),
     "Zermatt": ("ZER4", "ZER", None),
     "Goms": ("OBW3", "ULR", "GRH"),
+    "Oberwald": ("OBW2", "4OW0", None),
     "Puschlav": ("BER2", "ROB", "BEH"),
     "Oberengadin": ("BEV2", "SAM", None),
     "Engelberg": ("TIT2", "ENG", None),

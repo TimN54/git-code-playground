@@ -1,6 +1,6 @@
 # Schneeverhältnisse für Skitouren
 
-`schnee.py` vergleicht 22 Gebiete in den Schweizer Alpen, bis 8 Tage im Voraus. Pro Gebiet gibt es einen Punkt am Berg (2050 bis 2700 m) und einen im Tal darunter.
+`schnee.py` vergleicht 23 Gebiete in den Schweizer Alpen, bis 8 Tage im Voraus. Pro Gebiet gibt es einen Punkt am Berg (2050 bis 2700 m) und einen im Tal darunter.
 
 **Die Tabelle beschreibt den Schnee, nicht die Sicherheit.** Die angezeigte Lawinenstufe gilt für heute, nicht für den Tourentag. Massgebend ist immer das aktuelle [Lawinenbulletin](https://www.slf.ch).
 
